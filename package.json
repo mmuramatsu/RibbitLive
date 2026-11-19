@@ -1,0 +1,29 @@
+{
+  "name": "ssp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Real-Time P2P Screen Sharing Web Application (WebRTC Selective Mesh PoC)",
+  "workspaces": [
+    "packages/*",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "build:shared": "npm run build --workspace=@ssp/shared",
+    "dev": "npm run build:shared && concurrently -k -n server,client -c cyan,magenta \"npm run dev --workspace=@ssp/server\" \"npm run dev --workspace=@ssp/client\"",
+    "dev:server": "npm run build:shared && npm run dev --workspace=@ssp/server",
+    "dev:client": "npm run build:shared && npm run dev --workspace=@ssp/client",
+    "desktop:dev": "npm run build:shared && concurrently -k -n server,client,desktop -c cyan,magenta,green \"npm run dev --workspace=@ssp/server\" \"npm run dev --workspace=@ssp/client\" \"npm run desktop:dev --workspace=@ssp/client\"",
+    "desktop:build": "npm run build:shared && npm run desktop:build --workspace=@ssp/client",
+    "build": "npm run build:shared && npm run build --workspace=@ssp/server && npm run build --workspace=@ssp/client",
+    "typecheck": "npm run build:shared && npm run typecheck --workspace=@ssp/server && npm run typecheck --workspace=@ssp/client",
+    "test": "npm run build:shared && npm run test --workspace=@ssp/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
