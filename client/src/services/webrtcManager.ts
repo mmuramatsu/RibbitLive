@@ -135,6 +135,7 @@ export class WebRTCManager {
 
   // Broadcaster state
   private localStream: MediaStream | null = null;
+  private activeVideoTrack: MediaStreamTrack | null = null;
   private nativeAudio: NativeAudioCapture | null = null;
   private localAudioLabel: string | null = null;
   private lastVideoTrackLabel = '';
@@ -204,52 +205,116 @@ export class WebRTCManager {
     return { targetPid: null, targetLabel: null };
   }
 
-  getWatchingBroadcasterId(): string | null {
-    return this.watchingBroadcasterId;
+  private findSenderByKind(
+    pc: RTCPeerConnection,
+    kind: 'video' | 'audio',
+  ): RTCRtpSender | null {
+    if (typeof pc.getTransceivers === 'function') {
+      const transceiver = pc
+        .getTransceivers()
+        .find((t) => t.receiver.track?.kind === kind || t.sender.track?.kind === kind);
+      if (transceiver) {
+        return transceiver.sender;
+      }
+    }
+    return pc.getSenders().find((s) => s.track?.kind === kind) ?? null;
   }
 
-  // ---------------------------------------------------------------------------
-  // Broadcaster API (SRS Section 3.2)
-  // ---------------------------------------------------------------------------
-
-  async startSharing(
-    presetId: CapturePreset['id'] = '1080p30',
-    audioChoice: DesktopAudioChoice = { kind: 'auto' },
-  ): Promise<boolean> {
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-      this.callbacks.onError(
-        'Screen capture is unavailable. Modern browsers require HTTPS (or http://localhost) for getDisplayMedia().',
-      );
-      return false;
+  private async renegotiateOutboundPeer(viewerId: string, slot: PeerConnectionSlot): Promise<void> {
+    try {
+      const offer = await slot.pc.createOffer();
+      if (this.outboundSlots.get(viewerId) !== slot) {
+        return;
+      }
+      await slot.pc.setLocalDescription(offer);
+      if (this.outboundSlots.get(viewerId) !== slot || !offer.sdp) {
+        return;
+      }
+      this.callbacks.sendSignal({
+        type: 'webrtc-offer',
+        payload: {
+          targetId: viewerId,
+          senderId: this.selfId,
+          sdp: {
+            type: 'offer',
+            sdp: offer.sdp,
+          },
+        },
+      });
+    } catch (err) {
+      console.warn(`[SSP] Failed to renegotiate outbound peer ${viewerId}:`, err);
     }
+  }
 
-    if (this.localStream) {
-      this.stopSharing();
+  private async syncAudioTrackToOutboundPeers(audioTrack: MediaStreamTrack | null): Promise<void> {
+    const stream = this.localStream;
+    if (!stream) return;
+
+    const tasks: Promise<void>[] = [];
+    for (const [viewerId, slot] of this.outboundSlots.entries()) {
+      const sender = this.findSenderByKind(slot.pc, 'audio');
+      if (sender) {
+        tasks.push(
+          sender.replaceTrack(audioTrack).catch((err) => {
+            console.warn(`[SSP] replaceTrack(audio) failed for viewer ${viewerId}:`, err);
+          }),
+        );
+      } else if (audioTrack) {
+        slot.pc.addTrack(audioTrack, stream);
+        tasks.push(this.renegotiateOutboundPeer(viewerId, slot));
+      }
     }
+    await Promise.all(tasks);
+  }
 
-    const preset = CAPTURE_PRESETS[presetId];
+  private configureAudioTrack(audioTrack: MediaStreamTrack, isNative: boolean): void {
+    audioTrack.enabled = true;
+    if ('contentHint' in audioTrack) {
+      audioTrack.contentHint = 'music';
+    }
+    // Best-effort disable speech-oriented AEC/NS/AGC on browser-captured display audio
+    // (not needed for synthetic AudioWorklet tracks from native WASAPI capture).
+    if (!isNative && typeof audioTrack.applyConstraints === 'function') {
+      void audioTrack
+        .applyConstraints({
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        })
+        .catch(() => {
+          // Ignore if browser/OS does not allow changing display audio constraints.
+        });
+    }
+    audioTrack.addEventListener('ended', () => {
+      if (this.localStream?.getAudioTracks().includes(audioTrack)) {
+        this.notifySharingState();
+      }
+    });
+  }
+
+  private extractCaptureSurface(videoTrack: MediaStreamTrack): CaptureSurface {
+    const rawSurface = (videoTrack.getSettings() as MediaTrackSettings & {
+      displaySurface?: string;
+    }).displaySurface;
+    return rawSurface === 'monitor' || rawSurface === 'window' || rawSurface === 'browser'
+      ? rawSurface
+      : 'unknown';
+  }
+
+  private async captureDisplayMedia(
+    preset: CapturePreset,
+    useNativeAudio: boolean,
+  ): Promise<{ stream: MediaStream; audioWarning: string | null } | null> {
     const videoConstraints: MediaTrackConstraints = {
       width: { ideal: preset.width },
       height: { ideal: preset.height },
       frameRate: { ideal: preset.frameRate, max: preset.frameRate },
     };
 
-    const useNativeAudio = isNativeAudioAvailable();
-    const wantsNativeAudio = useNativeAudio && audioChoice.kind !== 'off';
-    // Create and unlock AudioContext inside the user-gesture handler BEFORE awaiting
-    // getDisplayMedia() so WebView2 never leaves it suspended after the picker closes.
-    const preparedAudioCtx = wantsNativeAudio ? prepareNativeAudioContext() : null;
-
-    const cleanupPreparedAudio = () => {
-      if (preparedAudioCtx) {
-        void preparedAudioCtx.close().catch(() => {});
-      }
-    };
-
     const preferredOptions: ExtendedDisplayMediaOptions = useNativeAudio
       ? {
           // Desktop (Tauri): capture video via WebView2 getDisplayMedia and attach
-          // native OS WASAPI loopback audio below (bypasses Chromium's 7.1 loopback bug).
+          // native OS WASAPI loopback audio separately (bypasses Chromium's 7.1 loopback bug).
           video: videoConstraints,
           audio: false,
         }
@@ -271,8 +336,7 @@ export class WebRTCManager {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         // User dismissed or cancelled browser screen picker — not an app error.
-        cleanupPreparedAudio();
-        return false;
+        return null;
       }
 
       // Fallback for browsers that reject extended display options or video constraints.
@@ -286,16 +350,15 @@ export class WebRTCManager {
             audio: !useNativeAudio,
           });
         } catch (fallbackErr) {
-          cleanupPreparedAudio();
           if (fallbackErr instanceof DOMException && fallbackErr.name === 'NotAllowedError') {
-            return false;
+            return null;
           }
           console.error('[SSP] getDisplayMedia fallback failed:', fallbackErr);
           const name = fallbackErr instanceof DOMException ? fallbackErr.name : 'Error';
           const message =
             fallbackErr instanceof Error ? fallbackErr.message : 'Failed to start screen capture.';
           this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
-          return false;
+          return null;
         }
       } else if (!useNativeAudio && err instanceof DOMException && err.name === 'NotReadableError') {
         // The OS audio loopback failed to open (on Windows this is Chromium's WASAPI
@@ -309,14 +372,14 @@ export class WebRTCManager {
           });
         } catch (retryErr) {
           if (retryErr instanceof DOMException && retryErr.name === 'NotAllowedError') {
-            return false;
+            return null;
           }
           console.error('[SSP] Video-only getDisplayMedia retry failed:', retryErr);
           const name = retryErr instanceof DOMException ? retryErr.name : 'Error';
           const message =
             retryErr instanceof Error ? retryErr.message : 'Failed to start screen capture.';
           this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
-          return false;
+          return null;
         }
         audioWarning =
           'Sharing video without audio: the browser could not start the system audio source. ' +
@@ -325,35 +388,75 @@ export class WebRTCManager {
           'mmsys.cpl > Configure, or disable 7.1 Surround in Logitech G HUB), or share a ' +
           'browser tab with "Share tab audio" instead.';
       } else {
-        cleanupPreparedAudio();
         console.error('[SSP] getDisplayMedia failed:', err);
         const name = err instanceof DOMException ? err.name : 'Error';
         const message = err instanceof Error ? err.message : 'Failed to start screen capture.';
         this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
-        return false;
+        return null;
       }
     }
 
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) {
-      cleanupPreparedAudio();
       stream.getTracks().forEach((track) => track.stop());
       this.callbacks.onError('No video track was returned by the display capture picker.');
+      return null;
+    }
+
+    return { stream, audioWarning };
+  }
+
+  getWatchingBroadcasterId(): string | null {
+    return this.watchingBroadcasterId;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Broadcaster API (SRS Section 3.2)
+  // ---------------------------------------------------------------------------
+
+  async startSharing(
+    presetId: CapturePreset['id'] = '1080p30',
+    audioChoice: DesktopAudioChoice = { kind: 'auto' },
+  ): Promise<boolean> {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      this.callbacks.onError(
+        'Screen capture is unavailable. Modern browsers require HTTPS (or http://localhost) for getDisplayMedia().',
+      );
       return false;
     }
+
+    if (this.localStream) {
+      return this.changeSource(presetId, audioChoice);
+    }
+
+    const preset = CAPTURE_PRESETS[presetId];
+    const useNativeAudio = isNativeAudioAvailable();
+    const wantsNativeAudio = useNativeAudio && audioChoice.kind !== 'off';
+    // Create and unlock AudioContext inside the user-gesture handler BEFORE awaiting
+    // getDisplayMedia() so WebView2 never leaves it suspended after the picker closes.
+    const preparedAudioCtx = wantsNativeAudio ? prepareNativeAudioContext() : null;
+
+    const cleanupPreparedAudio = () => {
+      if (preparedAudioCtx) {
+        void preparedAudioCtx.close().catch(() => {});
+      }
+    };
+
+    const captured = await this.captureDisplayMedia(preset, useNativeAudio);
+    if (!captured) {
+      cleanupPreparedAudio();
+      return false;
+    }
+
+    const { stream } = captured;
+    let { audioWarning } = captured;
+    const videoTrack = stream.getVideoTracks()[0]!;
 
     if ('contentHint' in videoTrack) {
       videoTrack.contentHint = preset.contentHint;
     }
 
-    const rawSurface = (videoTrack.getSettings() as MediaTrackSettings & {
-      displaySurface?: string;
-    }).displaySurface;
-    this.captureSurface =
-      rawSurface === 'monitor' || rawSurface === 'window' || rawSurface === 'browser'
-        ? rawSurface
-        : 'unknown';
-
+    this.captureSurface = this.extractCaptureSurface(videoTrack);
     this.lastVideoTrackLabel = videoTrack.label ?? '';
 
     // Desktop (Tauri): attach native WASAPI audio track — either a single app's
@@ -386,35 +489,15 @@ export class WebRTCManager {
 
     const audioTrack = stream.getAudioTracks()[0];
     if (audioTrack) {
-      audioTrack.enabled = true;
-      if ('contentHint' in audioTrack) {
-        audioTrack.contentHint = 'music';
-      }
-      // Best-effort disable speech-oriented AEC/NS/AGC on browser-captured display audio
-      // (not needed for synthetic AudioWorklet tracks from native WASAPI capture).
-      if (!this.nativeAudio && typeof audioTrack.applyConstraints === 'function') {
-        void audioTrack
-          .applyConstraints({
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          })
-          .catch(() => {
-            // Ignore if browser/OS does not allow changing display audio constraints.
-          });
-      }
-      audioTrack.addEventListener('ended', () => {
-        if (this.localStream === stream) {
-          this.notifySharingState();
-        }
-      });
+      this.configureAudioTrack(audioTrack, Boolean(this.nativeAudio));
     }
 
     // Handle the browser's native floating "Stop sharing" control (FR-2.3).
+    this.activeVideoTrack = videoTrack;
     videoTrack.addEventListener(
       'ended',
       () => {
-        if (this.localStream === stream) {
+        if (this.activeVideoTrack === videoTrack) {
           this.stopSharing();
         }
       },
@@ -436,6 +519,161 @@ export class WebRTCManager {
     return true;
   }
 
+  /**
+   * Seamlessly switches the shared screen/window (and resolution/FPS preset) while
+   * keeping all connected viewers attached via `RTCRtpSender.replaceTrack()`.
+   * Cancelling the capture picker leaves the current broadcast untouched.
+   */
+  async changeSource(
+    presetId: CapturePreset['id'] = '1080p30',
+    audioChoice: DesktopAudioChoice = { kind: 'auto' },
+  ): Promise<boolean> {
+    if (!this.localStream) {
+      return this.startSharing(presetId, audioChoice);
+    }
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+      return false;
+    }
+
+    const preset = CAPTURE_PRESETS[presetId];
+    const useNativeAudio = isNativeAudioAvailable();
+    const needsNewNativeCapture =
+      useNativeAudio && audioChoice.kind !== 'off' && this.nativeAudio === null;
+    const preparedAudioCtx = needsNewNativeCapture ? prepareNativeAudioContext() : null;
+
+    const cleanupPreparedAudio = () => {
+      if (preparedAudioCtx) {
+        void preparedAudioCtx.close().catch(() => {});
+      }
+    };
+
+    const captured = await this.captureDisplayMedia(preset, useNativeAudio);
+    if (!captured) {
+      cleanupPreparedAudio();
+      return false;
+    }
+
+    // Guard in case the user stopped sharing while the picker dialog was open.
+    if (!this.localStream) {
+      cleanupPreparedAudio();
+      captured.stream.getTracks().forEach((track) => track.stop());
+      return false;
+    }
+
+    const { stream: newStream } = captured;
+    let { audioWarning } = captured;
+    const newVideoTrack = newStream.getVideoTracks()[0]!;
+
+    if ('contentHint' in newVideoTrack) {
+      newVideoTrack.contentHint = preset.contentHint;
+    }
+
+    // 1. Replace video track on every connected viewer (zero disconnect / no SDP renegotiation).
+    const replaceTasks: Promise<void>[] = [];
+    for (const [viewerId, slot] of this.outboundSlots.entries()) {
+      const videoSender = this.findSenderByKind(slot.pc, 'video');
+      if (videoSender) {
+        replaceTasks.push(
+          videoSender.replaceTrack(newVideoTrack).catch((err) => {
+            console.warn(`[SSP] replaceTrack(video) failed for viewer ${viewerId}:`, err);
+          }),
+        );
+      }
+    }
+    await Promise.all(replaceTasks);
+
+    // 2. Swap video track inside `localStream` (for future viewers) and stop the old track.
+    const oldVideoTrack = this.activeVideoTrack ?? this.localStream.getVideoTracks()[0] ?? null;
+    this.activeVideoTrack = newVideoTrack;
+    newVideoTrack.addEventListener(
+      'ended',
+      () => {
+        if (this.activeVideoTrack === newVideoTrack) {
+          this.stopSharing();
+        }
+      },
+      { once: true },
+    );
+
+    if (oldVideoTrack && oldVideoTrack !== newVideoTrack) {
+      this.localStream.removeTrack(oldVideoTrack);
+    }
+    this.localStream.addTrack(newVideoTrack);
+    if (oldVideoTrack && oldVideoTrack !== newVideoTrack) {
+      oldVideoTrack.stop();
+    }
+
+    this.captureSurface = this.extractCaptureSurface(newVideoTrack);
+    this.lastVideoTrackLabel = newVideoTrack.label ?? '';
+
+    // 3. Keep audio synchronized with the new source.
+    if (useNativeAudio) {
+      if (audioChoice.kind === 'off') {
+        cleanupPreparedAudio();
+        if (this.nativeAudio) {
+          this.nativeAudio.pauseCapture();
+          this.localAudioLabel = null;
+        }
+      } else if (this.nativeAudio) {
+        cleanupPreparedAudio();
+        // In Auto mode, automatically re-match the newly selected window's app PID.
+        if (audioChoice.kind === 'auto' || !this.hasLocalAudio()) {
+          await this.switchDesktopAudioSource(audioChoice);
+        }
+      } else {
+        // Stream started with audio Off; start native capture now and add track to live peers.
+        try {
+          const { targetPid, targetLabel } = await this.resolveDesktopAudioTarget(
+            audioChoice,
+            this.lastVideoTrackLabel,
+          );
+          const nativeCapture = await startNativeSystemAudio(targetPid, preparedAudioCtx);
+          this.nativeAudio = nativeCapture;
+          this.localAudioLabel = this.formatNativeAudioLabel(
+            nativeCapture.mode,
+            targetLabel,
+            nativeCapture.targetPid,
+          );
+          this.configureAudioTrack(nativeCapture.track, true);
+          this.localStream.addTrack(nativeCapture.track);
+          await this.syncAudioTrackToOutboundPeers(nativeCapture.track);
+        } catch (err) {
+          console.warn('[SSP] Failed to start native audio during Change Source:', err);
+          const detail = err instanceof Error ? err.message : String(err);
+          audioWarning = `Switched video without audio: native audio failed (${detail}).`;
+        }
+      }
+    } else {
+      cleanupPreparedAudio();
+      const oldAudioTrack = this.localStream.getAudioTracks()[0] ?? null;
+      const newAudioTrack = newStream.getAudioTracks()[0] ?? null;
+
+      if (newAudioTrack) {
+        this.configureAudioTrack(newAudioTrack, false);
+      }
+
+      if (oldAudioTrack && oldAudioTrack !== newAudioTrack) {
+        this.localStream.removeTrack(oldAudioTrack);
+      }
+      if (newAudioTrack) {
+        this.localStream.addTrack(newAudioTrack);
+      }
+
+      await this.syncAudioTrackToOutboundPeers(newAudioTrack);
+
+      if (oldAudioTrack && oldAudioTrack !== newAudioTrack) {
+        oldAudioTrack.stop();
+      }
+    }
+
+    this.notifySharingState();
+    if (audioWarning) {
+      this.callbacks.onError(audioWarning);
+    }
+    return true;
+  }
+
   stopSharing(notifyServer = true): void {
     const wasSharing = this.localStream !== null;
 
@@ -447,6 +685,7 @@ export class WebRTCManager {
       this.nativeAudio.stop();
       this.nativeAudio = null;
     }
+    this.activeVideoTrack = null;
     this.localAudioLabel = null;
     this.lastVideoTrackLabel = '';
 
@@ -474,14 +713,46 @@ export class WebRTCManager {
   /**
    * Live-switches the desktop native WASAPI audio source mid-share (e.g. from
    * "All system audio" to "VLC only" or "Off") without interrupting video or
-   * renegotiating WebRTC peer connections.
-   *
-   * Returns `true` if switched live, or `false` if the stream was originally
-   * started without an audio track (in which case Change Source is needed).
+   * disconnecting viewers. If the stream started with audio Off, starts native
+   * audio and renegotiates in-place.
    */
   async switchDesktopAudioSource(choice: DesktopAudioChoice): Promise<boolean> {
-    if (!isNativeAudioAvailable() || !this.localStream || !this.nativeAudio) {
+    if (!isNativeAudioAvailable() || !this.localStream) {
       return false;
+    }
+
+    if (!this.nativeAudio) {
+      if (choice.kind === 'off') {
+        this.localAudioLabel = null;
+        this.notifySharingState();
+        return true;
+      }
+      try {
+        const { targetPid, targetLabel } = await this.resolveDesktopAudioTarget(
+          choice,
+          this.lastVideoTrackLabel,
+        );
+        const nativeCapture = await startNativeSystemAudio(targetPid);
+        if (!this.localStream) {
+          nativeCapture.stop();
+          return false;
+        }
+        this.nativeAudio = nativeCapture;
+        this.localAudioLabel = this.formatNativeAudioLabel(
+          nativeCapture.mode,
+          targetLabel,
+          nativeCapture.targetPid,
+        );
+        this.configureAudioTrack(nativeCapture.track, true);
+        this.localStream.addTrack(nativeCapture.track);
+        await this.syncAudioTrackToOutboundPeers(nativeCapture.track);
+        this.notifySharingState();
+        return true;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.callbacks.onError(`Could not enable audio source: ${detail}`);
+        return false;
+      }
     }
 
     if (choice.kind === 'off') {
@@ -702,68 +973,85 @@ export class WebRTCManager {
       return;
     }
 
-    if (this.inboundSlot) {
-      this.inboundSlot.pc.close();
-      this.inboundSlot = null;
-    }
+    // Reuse the existing PeerConnection when the broadcaster renegotiates in-place
+    // (e.g., adding an audio track mid-share without disconnecting viewers).
+    const canReuseExisting =
+      this.inboundSlot !== null &&
+      this.inboundSlot.peerId === broadcasterId &&
+      this.inboundSlot.pc.signalingState === 'stable' &&
+      this.inboundSlot.pc.connectionState !== 'failed' &&
+      this.inboundSlot.pc.connectionState !== 'closed';
 
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
-    const early = this.earlyInboundCandidates.get(broadcasterId) ?? [];
-    this.earlyInboundCandidates.delete(broadcasterId);
+    let slot: PeerConnectionSlot;
+    let pc: RTCPeerConnection;
 
-    const slot: PeerConnectionSlot = {
-      peerId: broadcasterId,
-      pc,
-      pendingIceCandidates: early,
-    };
-    this.inboundSlot = slot;
-
-    // Always assemble all incoming video + audio tracks into one unified MediaStream
-    // so separate per-track streams can never overwrite each other.
-    const assembledStream = new MediaStream();
-    this.remoteStream = assembledStream;
-
-    const notifyRemoteTracks = () => {
-      if (this.inboundSlot !== slot) return;
-      const hasAudio = assembledStream
-        .getAudioTracks()
-        .some((track) => track.readyState === 'live');
-      this.callbacks.onRemoteStreamChange(broadcasterId, assembledStream, hasAudio);
-    };
-
-    pc.addEventListener('track', (event) => {
-      if (this.inboundSlot !== slot) return;
-      if (!assembledStream.getTracks().some((t) => t.id === event.track.id)) {
-        assembledStream.addTrack(event.track);
+    if (canReuseExisting && this.inboundSlot) {
+      slot = this.inboundSlot;
+      pc = slot.pc;
+    } else {
+      if (this.inboundSlot) {
+        this.inboundSlot.pc.close();
+        this.inboundSlot = null;
       }
-      event.track.addEventListener('ended', notifyRemoteTracks);
-      notifyRemoteTracks();
-    });
 
-    pc.addEventListener('icecandidate', (event) => {
-      if (!event.candidate || this.inboundSlot !== slot) {
-        return;
-      }
-      this.callbacks.sendSignal({
-        type: 'ice-candidate',
-        payload: {
-          targetId: broadcasterId,
-          senderId: this.selfId,
-          candidate: event.candidate.toJSON(),
-          senderRole: 'viewer',
-        },
+      pc = new RTCPeerConnection({ iceServers: this.iceServers });
+      const early = this.earlyInboundCandidates.get(broadcasterId) ?? [];
+      this.earlyInboundCandidates.delete(broadcasterId);
+
+      slot = {
+        peerId: broadcasterId,
+        pc,
+        pendingIceCandidates: early,
+      };
+      this.inboundSlot = slot;
+
+      // Always assemble all incoming video + audio tracks into one unified MediaStream
+      // so separate per-track streams can never overwrite each other.
+      const assembledStream = new MediaStream();
+      this.remoteStream = assembledStream;
+
+      const notifyRemoteTracks = () => {
+        if (this.inboundSlot !== slot) return;
+        const hasAudio = assembledStream
+          .getAudioTracks()
+          .some((track) => track.readyState === 'live');
+        this.callbacks.onRemoteStreamChange(broadcasterId, assembledStream, hasAudio);
+      };
+
+      pc.addEventListener('track', (event) => {
+        if (this.inboundSlot !== slot) return;
+        if (!assembledStream.getTracks().some((t) => t.id === event.track.id)) {
+          assembledStream.addTrack(event.track);
+        }
+        event.track.addEventListener('ended', notifyRemoteTracks);
+        notifyRemoteTracks();
       });
-    });
 
-    pc.addEventListener('connectionstatechange', () => {
-      if (this.inboundSlot !== slot) return;
-      if (pc.connectionState === 'failed') {
-        this.callbacks.onError('Peer connection failed. Try watching the stream again.');
-        this.stopWatching(true);
-      } else if (pc.connectionState === 'closed') {
-        this.stopWatching(false);
-      }
-    });
+      pc.addEventListener('icecandidate', (event) => {
+        if (!event.candidate || this.inboundSlot !== slot) {
+          return;
+        }
+        this.callbacks.sendSignal({
+          type: 'ice-candidate',
+          payload: {
+            targetId: broadcasterId,
+            senderId: this.selfId,
+            candidate: event.candidate.toJSON(),
+            senderRole: 'viewer',
+          },
+        });
+      });
+
+      pc.addEventListener('connectionstatechange', () => {
+        if (this.inboundSlot !== slot) return;
+        if (pc.connectionState === 'failed') {
+          this.callbacks.onError('Peer connection failed. Try watching the stream again.');
+          this.stopWatching(true);
+        } else if (pc.connectionState === 'closed') {
+          this.stopWatching(false);
+        }
+      });
+    }
 
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
@@ -796,7 +1084,9 @@ export class WebRTCManager {
         },
       });
 
-      this.startStatsPolling(pc);
+      if (!canReuseExisting) {
+        this.startStatsPolling(pc);
+      }
     } catch (err) {
       this.stopWatching(true);
       const message = err instanceof Error ? err.message : 'Failed to negotiate WebRTC answer.';

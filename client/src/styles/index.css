@@ -493,6 +493,12 @@ body,
   gap: 0.6rem;
 }
 
+.sharing-action-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
 .sharing-meta {
   display: flex;
   align-items: center;

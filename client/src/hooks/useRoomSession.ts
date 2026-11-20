@@ -23,6 +23,7 @@ export interface RoomSessionState {
 
 export interface RoomSessionActions {
   startSharing: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
+  changeSource: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
   switchDesktopAudioSource: (audioChoice: DesktopAudioChoice) => Promise<boolean>;
   stopSharing: () => void;
   watchBroadcaster: (broadcasterId: string) => void;
@@ -202,6 +203,14 @@ export function useRoomSession(
     [],
   );
 
+  const changeSource = useCallback(
+    async (presetId: CapturePreset['id'], audioChoice: DesktopAudioChoice = { kind: 'auto' }) => {
+      setErrorMessage(null);
+      await webrtcRef.current?.changeSource(presetId, audioChoice);
+    },
+    [],
+  );
+
   const switchDesktopAudioSource = useCallback(
     async (audioChoice: DesktopAudioChoice): Promise<boolean> => {
       setErrorMessage(null);
@@ -243,6 +252,7 @@ export function useRoomSession(
     streamStats,
     errorMessage,
     startSharing,
+    changeSource,
     switchDesktopAudioSource,
     stopSharing,
     watchBroadcaster,

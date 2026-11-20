@@ -26,6 +26,7 @@ interface RoomSidebarProps {
   activeViewerCount: number;
   watchingBroadcasterId: string | null;
   onStartSharing: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
+  onChangeSource: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
   onSwitchDesktopAudioSource: (audioChoice: DesktopAudioChoice) => Promise<boolean>;
   onStopSharing: () => void;
   onWatchBroadcaster: (broadcasterId: string) => void;
@@ -35,7 +36,7 @@ interface RoomSidebarProps {
 
 function getNoAudioHint(surface: CaptureSurface | null, isDesktop: boolean): string {
   if (isDesktop) {
-    return 'Audio sharing is off (or unavailable). Pick an app or "Auto" under Audio Source (if you started sharing with Off, click Change Source to enable audio).';
+    return 'Audio sharing is off (or unavailable). Pick an app or "Auto" under Audio Source to enable audio live without disconnecting viewers.';
   }
   const isFirefox =
     typeof navigator !== 'undefined' &&
@@ -79,6 +80,7 @@ export function RoomSidebar({
   activeViewerCount,
   watchingBroadcasterId,
   onStartSharing,
+  onChangeSource,
   onSwitchDesktopAudioSource,
   onStopSharing,
   onWatchBroadcaster,
@@ -252,13 +254,23 @@ export function RoomSidebar({
           </>
         ) : (
           <div className="sharing-active-box">
-            <button
-              type="button"
-              className="btn btn-danger btn-full"
-              onClick={onStopSharing}
-            >
-              Stop Sharing
-            </button>
+            <div className="sharing-action-row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-full"
+                onClick={() => void onChangeSource(presetId, parseAudioChoice(audioSourceValue))}
+                title="Switch screen or window without disconnecting viewers"
+              >
+                Change Screen
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-full"
+                onClick={onStopSharing}
+              >
+                Stop Sharing
+              </button>
+            </div>
             <div className="sharing-meta">
               <span className="live-dot" aria-hidden="true" />
               <span>
@@ -272,18 +284,34 @@ export function RoomSidebar({
               )}
             </div>
 
+            <label className="preset-picker">
+              <span>Capture Target</span>
+              <select
+                value={presetId}
+                onChange={(e) => setPresetId(e.target.value as CapturePreset['id'])}
+              >
+                {Object.values(CAPTURE_PRESETS).map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
             {renderDesktopAudioPicker()}
 
             {!hasLocalAudio && (
               <div className="mesh-warning">
                 <p style={{ margin: '0 0 0.5rem' }}>{getNoAudioHint(captureSurface, isDesktop)}</p>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-xs"
-                  onClick={() => void onStartSharing(presetId, parseAudioChoice(audioSourceValue))}
-                >
-                  Change Source
-                </button>
+                {!isDesktop && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => void onChangeSource(presetId, parseAudioChoice(audioSourceValue))}
+                  >
+                    Change Source
+                  </button>
+                )}
               </div>
             )}
             {activeViewerCount > ROOM_LIMITS.recommendedMaxViewersPerBroadcaster && (
