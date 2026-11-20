@@ -50,20 +50,23 @@ npm run test
 npm run build
 ```
 
-### Desktop App (Tauri — Native System Audio)
+### Desktop App (Tauri — Native Windows Broadcaster & Per-App Audio)
 
-Chromium's browser `getDisplayMedia()` fails with `NotReadableError: Could not start audio source` on Windows when the default playback device is configured for multi-channel surround (5.1/7.1, such as 8-channel gaming headsets).
+On Windows, the Tauri v2 desktop app (`client/src-tauri`) replaces WebView2's `getDisplayMedia()` broadcaster with a **native Rust capture and WebRTC broadcast engine** while keeping WebView2 for the React UI and viewer playback:
 
-The Tauri v2 desktop app (`client/src-tauri`) solves this by capturing audio natively via **Windows WASAPI Process Loopback**:
-
-- **Per-app audio (`INCLUDE_TARGET_PROCESS_TREE`):** Automatically detects the shared window's app (or lets you pick any running app like VLC, Chrome, or a game in the sidebar, including switching apps live mid-share) so Discord voice calls and other background apps are completely excluded.
-- **All system audio (`EXCLUDE_TARGET_PROCESS_TREE`):** Captures all PC sound except SSP and its WebView2 child processes (no self-echo), with an automatic fallback to endpoint loopback + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` downmixing to 48 kHz stereo float on older Windows 10 builds.
+- **Borderless `Windows.Graphics.Capture` (`windows-capture`):** Eliminates WebView2's *"is sharing your screen"* floating popup (and removes the yellow capture border on Windows 11) with a custom Discord-style **Source Picker** showing live thumbnails of screens and open windows.
+- **Google `libwebrtc` Broadcaster (via LiveKit Rust bindings):** Uses Chrome's battle-tested encoders (VP8/VP9/H.264), libyuv SIMD color conversion, GCC congestion control, NACK/FEC, and live bitrate/FPS/resolution controls.
+- **Direct WASAPI → Opus Audio Pipeline (`audio/windows.rs`):** Feeds 48 kHz stereo PCM straight from Windows WASAPI Process Loopback into `NativeAudioSource` (128 kbps stereo Opus, AEC/NS/AGC off) — bypassing Chromium's 5.1/7.1 surround loopback bug and skipping IPC/AudioWorklet latency:
+  - **Auto / Per-app audio (`INCLUDE_TARGET_PROCESS_TREE`):** Selecting a window in the picker automatically isolates that exact window's app (e.g. VLC or a game), completely excluding Discord voice calls and other apps.
+  - **All system audio (`EXCLUDE_TARGET_PROCESS_TREE`):** Captures all PC sound except SSP itself (zero echo), with automatic fallback to endpoint loopback + `AUTOCONVERTPCM` on older Windows 10 builds.
+- **Live Switching & Legacy Fallback:** Switch screens/windows, quality presets, bitrate, or audio apps mid-share without disconnecting viewers. A **"Use browser capture (legacy)"** toggle (and automatic fallback on native init errors) keeps the `getDisplayMedia()` path available on all platforms.
 
 #### Desktop Prerequisites (Windows)
 
 - Rust toolchain (`stable-x86_64-pc-windows-msvc`)
 - Visual Studio 2022 Build Tools (**Desktop development with C++**)
 - Microsoft Edge WebView2 Runtime (preinstalled on Windows 10/11)
+- `client/src-tauri/.cargo/config.toml` automatically configures static CRT (`/MT`) and caches the prebuilt `libwebrtc` SDK in `.lk-webrtc/` (gitignored) at repo root to stay under Windows' 260-char `MAX_PATH` limit.
 
 #### Run Desktop App in Development
 

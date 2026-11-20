@@ -1,3 +1,4 @@
+import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   CAPTURE_PRESETS,
   DEFAULT_ICE_SERVERS,
@@ -16,6 +17,26 @@ import {
   type NativeAudioCapture,
   type NativeAudioMode,
 } from './nativeAudio';
+import {
+  addNativeViewer,
+  changeNativeSource as invokeChangeNativeSource,
+  getNativeBroadcastStats,
+  handleNativeAnswer,
+  handleNativeIce,
+  NATIVE_QUALITY_PRESETS,
+  onNativeSignal,
+  removeNativeViewer,
+  setNativeAudioSource,
+  startNativeBroadcast,
+  stopNativeBroadcast,
+  updateNativeQuality as invokeUpdateNativeQuality,
+  type NativeBroadcastStats,
+  type NativeCodecChoice,
+  type NativeIceServer,
+  type NativeQualityOptions,
+  type NativeQualityPresetId,
+  type NativeSignalEvent,
+} from './nativeBroadcaster';
 
 export interface StreamStats {
   width: number;
@@ -31,6 +52,15 @@ export interface StreamStats {
 
 export type CaptureSurface = 'monitor' | 'window' | 'browser' | 'unknown';
 
+export interface NativeShareRequest {
+  sourceId: string;
+  presetId: NativeQualityPresetId;
+  bitrateKbps: number;
+  codec: NativeCodecChoice;
+  audioChoice: DesktopAudioChoice;
+  fallbackToBrowserOnFailure?: boolean;
+}
+
 export interface WebRTCManagerCallbacks {
   sendSignal: (message: ClientToServerMessage) => void;
   onSharingChange: (
@@ -39,6 +69,11 @@ export interface WebRTCManagerCallbacks {
     hasAudio: boolean,
     captureSurface: CaptureSurface | null,
     localAudioLabel: string | null,
+    meta?: {
+      isNative: boolean;
+      sourceId: string | null;
+      sourceTitle: string | null;
+    },
   ) => void;
   onRemoteStreamChange: (
     broadcasterId: string | null,
@@ -46,6 +81,7 @@ export interface WebRTCManagerCallbacks {
     hasAudio: boolean,
   ) => void;
   onStreamStatsChange: (stats: StreamStats | null) => void;
+  onBroadcastStatsChange?: (stats: NativeBroadcastStats | null) => void;
   onError: (message: string) => void;
 }
 
@@ -133,7 +169,7 @@ export class WebRTCManager {
   private readonly iceServers: RTCIceServer[];
   private selfId = '';
 
-  // Broadcaster state
+  // Broadcaster state (WebView2 / Browser path)
   private localStream: MediaStream | null = null;
   private activeVideoTrack: MediaStreamTrack | null = null;
   private nativeAudio: NativeAudioCapture | null = null;
@@ -141,6 +177,15 @@ export class WebRTCManager {
   private lastVideoTrackLabel = '';
   private captureSurface: CaptureSurface | null = null;
   private readonly outboundSlots = new Map<string, PeerConnectionSlot>();
+
+  // Broadcaster state (Native Rust WGC + libwebrtc path)
+  private nativeActive = false;
+  private nativeHasAudio = false;
+  private nativeViewerCount = 0;
+  private nativeSourceId: string | null = null;
+  private nativeSourceTitle: string | null = null;
+  private nativeUnlisten: UnlistenFn | null = null;
+  private nativeStatsTimer: number | null = null;
 
   // Viewer state
   private watchingBroadcasterId: string | null = null;
@@ -163,15 +208,242 @@ export class WebRTCManager {
   }
 
   isSharing(): boolean {
-    return this.localStream !== null;
+    return this.nativeActive || this.localStream !== null;
+  }
+
+  isNativeBroadcasting(): boolean {
+    return this.nativeActive;
   }
 
   hasLocalAudio(): boolean {
+    if (this.nativeActive) {
+      return this.nativeHasAudio;
+    }
     return Boolean(
       this.localStream
         ?.getAudioTracks()
         .some((track) => track.readyState === 'live' && track.enabled),
     );
+  }
+
+  private buildNativeIceServers(): NativeIceServer[] {
+    return this.iceServers.map((s) => ({
+      urls: Array.isArray(s.urls) ? s.urls : [s.urls],
+      ...(s.username ? { username: s.username } : {}),
+      ...(typeof s.credential === 'string' ? { password: s.credential } : {}),
+    }));
+  }
+
+  private startNativeStatsPolling(): void {
+    this.stopNativeStatsPolling();
+    const poll = async () => {
+      if (!this.nativeActive) {
+        this.stopNativeStatsPolling();
+        return;
+      }
+      try {
+        const stats = await getNativeBroadcastStats();
+        if (!this.nativeActive) return;
+        this.callbacks.onBroadcastStatsChange?.(stats.isActive ? stats : null);
+      } catch {
+        // Ignore transient stats polling errors while stopping
+      }
+    };
+    void poll();
+    this.nativeStatsTimer = window.setInterval(() => void poll(), 1500);
+  }
+
+  private stopNativeStatsPolling(): void {
+    if (this.nativeStatsTimer !== null) {
+      window.clearInterval(this.nativeStatsTimer);
+      this.nativeStatsTimer = null;
+    }
+    this.callbacks.onBroadcastStatsChange?.(null);
+  }
+
+  private handleNativeSignalEvent(event: NativeSignalEvent): void {
+    if (!this.nativeActive) {
+      return;
+    }
+    switch (event.kind) {
+      case 'offer':
+        this.callbacks.sendSignal({
+          type: 'webrtc-offer',
+          payload: {
+            targetId: event.viewerId,
+            senderId: this.selfId,
+            sdp: {
+              type: 'offer',
+              sdp: event.sdp,
+            },
+          },
+        });
+        break;
+
+      case 'iceCandidate':
+        this.callbacks.sendSignal({
+          type: 'ice-candidate',
+          payload: {
+            targetId: event.viewerId,
+            senderId: this.selfId,
+            senderRole: 'broadcaster',
+            candidate: {
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid ?? '0',
+              sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
+            },
+          },
+        });
+        break;
+
+      case 'viewerState':
+        if (event.state === 'failed' || event.state === 'closed') {
+          void removeNativeViewer(event.viewerId)
+            .then((count) => {
+              if (!this.nativeActive) return;
+              this.nativeViewerCount = count;
+              this.notifySharingState();
+            })
+            .catch(() => {});
+        }
+        break;
+
+      case 'captureEnded':
+        this.stopSharing(true);
+        if (event.reason) {
+          this.callbacks.onError(event.reason);
+        }
+        break;
+
+      case 'audioChanged':
+        this.nativeHasAudio = event.hasAudio;
+        this.localAudioLabel = event.audioLabel;
+        this.notifySharingState();
+        break;
+
+      case 'error':
+        this.callbacks.onError(event.message);
+        break;
+    }
+  }
+
+  async startNativeSharing(request: NativeShareRequest): Promise<boolean> {
+    if (this.nativeActive) {
+      return this.changeNativeSource(request);
+    }
+    if (this.localStream) {
+      this.stopSharing(false);
+    }
+
+    const preset = NATIVE_QUALITY_PRESETS[request.presetId];
+
+    // Attach signaling listener BEFORE invoking start_broadcast so early events are never missed.
+    if (this.nativeUnlisten) {
+      this.nativeUnlisten();
+      this.nativeUnlisten = null;
+    }
+    try {
+      this.nativeUnlisten = await onNativeSignal((event) => {
+        this.handleNativeSignalEvent(event);
+      });
+
+      const result = await startNativeBroadcast({
+        sourceId: request.sourceId,
+        maxWidth: preset.maxWidth,
+        maxHeight: preset.maxHeight,
+        maxFps: preset.maxFps,
+        contentHint: preset.contentHint,
+        bitrateKbps: request.bitrateKbps,
+        codec: request.codec,
+        audioChoice: request.audioChoice,
+        iceServers: this.buildNativeIceServers(),
+      });
+
+      this.nativeActive = true;
+      this.nativeViewerCount = 0;
+      this.nativeSourceId = result.sourceId;
+      this.nativeSourceTitle = result.sourceTitle;
+      this.nativeHasAudio = result.hasAudio;
+      this.localAudioLabel = result.audioLabel;
+      this.captureSurface = result.sourceKind === 'window' ? 'window' : 'monitor';
+
+      this.callbacks.sendSignal({
+        type: 'share-status',
+        payload: {
+          userId: this.selfId,
+          isSharing: true,
+        },
+      });
+      this.notifySharingState();
+      this.startNativeStatsPolling();
+
+      if (result.audioWarning) {
+        this.callbacks.onError(result.audioWarning);
+      }
+      return true;
+    } catch (err) {
+      if (this.nativeUnlisten) {
+        this.nativeUnlisten();
+        this.nativeUnlisten = null;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      console.error('[SSP] Native broadcaster start failed:', err);
+
+      if (request.fallbackToBrowserOnFailure) {
+        this.callbacks.onError(
+          `Native capture failed (${detail}). Falling back to browser capture...`,
+        );
+        const legacyPreset: CapturePreset['id'] = preset.maxFps >= 60 ? '1080p60' : '1080p30';
+        return this.startSharing(legacyPreset, request.audioChoice);
+      }
+
+      this.callbacks.onError(`Could not start native screen capture: ${detail}`);
+      return false;
+    }
+  }
+
+  async changeNativeSource(request: NativeShareRequest): Promise<boolean> {
+    if (!this.nativeActive) {
+      return this.startNativeSharing(request);
+    }
+
+    const preset = NATIVE_QUALITY_PRESETS[request.presetId];
+    try {
+      const result = await invokeChangeNativeSource({
+        sourceId: request.sourceId,
+        maxWidth: preset.maxWidth,
+        maxHeight: preset.maxHeight,
+        maxFps: preset.maxFps,
+        contentHint: preset.contentHint,
+        bitrateKbps: request.bitrateKbps,
+        audioChoice: request.audioChoice,
+      });
+
+      this.nativeSourceId = result.sourceId;
+      this.nativeSourceTitle = result.sourceTitle;
+      this.nativeHasAudio = result.hasAudio;
+      this.localAudioLabel = result.audioLabel;
+      this.captureSurface = result.sourceKind === 'window' ? 'window' : 'monitor';
+      this.notifySharingState();
+
+      if (result.audioWarning) {
+        this.callbacks.onError(result.audioWarning);
+      }
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.callbacks.onError(`Could not switch screen source: ${detail}`);
+      return false;
+    }
+  }
+
+  async updateNativeQuality(options: NativeQualityOptions): Promise<void> {
+    if (!this.nativeActive) return;
+    try {
+      await invokeUpdateNativeQuality(options);
+    } catch (err) {
+      console.warn('[SSP] updateNativeQuality failed:', err);
+    }
   }
 
   private formatNativeAudioLabel(
@@ -675,6 +947,37 @@ export class WebRTCManager {
   }
 
   stopSharing(notifyServer = true): void {
+    if (this.nativeActive) {
+      this.nativeActive = false;
+      this.nativeViewerCount = 0;
+      this.nativeHasAudio = false;
+      this.nativeSourceId = null;
+      this.nativeSourceTitle = null;
+      this.localAudioLabel = null;
+      this.captureSurface = null;
+      this.stopNativeStatsPolling();
+
+      if (this.nativeUnlisten) {
+        this.nativeUnlisten();
+        this.nativeUnlisten = null;
+      }
+
+      void stopNativeBroadcast().catch(() => {});
+
+      if (notifyServer) {
+        this.callbacks.sendSignal({
+          type: 'share-status',
+          payload: {
+            userId: this.selfId,
+            isSharing: false,
+          },
+        });
+      }
+
+      this.notifySharingState();
+      return;
+    }
+
     const wasSharing = this.localStream !== null;
 
     for (const viewerId of Array.from(this.outboundSlots.keys())) {
@@ -717,6 +1020,23 @@ export class WebRTCManager {
    * audio and renegotiates in-place.
    */
   async switchDesktopAudioSource(choice: DesktopAudioChoice): Promise<boolean> {
+    if (this.nativeActive) {
+      try {
+        const status = await setNativeAudioSource(choice);
+        this.nativeHasAudio = status.hasAudio;
+        this.localAudioLabel = status.audioLabel;
+        this.notifySharingState();
+        if (status.audioWarning) {
+          this.callbacks.onError(status.audioWarning);
+        }
+        return true;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        this.callbacks.onError(`Could not switch audio source: ${detail}`);
+        return false;
+      }
+    }
+
     if (!isNativeAudioAvailable() || !this.localStream) {
       return false;
     }
@@ -783,6 +1103,19 @@ export class WebRTCManager {
   }
 
   async handleWatchRequest(viewerId: string): Promise<void> {
+    if (this.nativeActive) {
+      try {
+        const count = await addNativeViewer(viewerId);
+        if (!this.nativeActive) return;
+        this.nativeViewerCount = count;
+        this.notifySharingState();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to connect viewer.';
+        this.callbacks.onError(message);
+      }
+      return;
+    }
+
     if (!this.localStream) {
       return;
     }
@@ -858,6 +1191,17 @@ export class WebRTCManager {
   }
 
   async handleAnswer(viewerId: string, sdp: SessionDescriptionPayload): Promise<void> {
+    if (this.nativeActive) {
+      if (!sdp.sdp) return;
+      try {
+        await handleNativeAnswer(viewerId, sdp.sdp);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to apply SDP answer.';
+        this.callbacks.onError(message);
+      }
+      return;
+    }
+
     const slot = this.outboundSlots.get(viewerId);
     if (!slot) {
       return;
@@ -873,6 +1217,17 @@ export class WebRTCManager {
   }
 
   handleStopWatching(viewerId: string): void {
+    if (this.nativeActive) {
+      void removeNativeViewer(viewerId)
+        .then((count) => {
+          if (!this.nativeActive) return;
+          this.nativeViewerCount = count;
+          this.notifySharingState();
+        })
+        .catch(() => {});
+      return;
+    }
+
     if (this.outboundSlots.has(viewerId)) {
       this.closeOutboundConnection(viewerId);
       this.notifySharingState();
@@ -891,11 +1246,16 @@ export class WebRTCManager {
 
   private notifySharingState(): void {
     this.callbacks.onSharingChange(
-      this.localStream !== null,
-      this.outboundSlots.size,
+      this.isSharing(),
+      this.nativeActive ? this.nativeViewerCount : this.outboundSlots.size,
       this.hasLocalAudio(),
       this.captureSurface,
       this.localAudioLabel,
+      {
+        isNative: this.nativeActive,
+        sourceId: this.nativeSourceId,
+        sourceTitle: this.nativeSourceTitle,
+      },
     );
   }
 
@@ -1103,6 +1463,25 @@ export class WebRTCManager {
     candidate: IceCandidatePayload,
     senderRole?: PeerRole,
   ): Promise<void> {
+    if (
+      this.nativeActive &&
+      (senderRole === 'viewer' ||
+        (senderRole === undefined && this.inboundSlot?.peerId !== senderId))
+    ) {
+      if (candidate.candidate) {
+        try {
+          await handleNativeIce(senderId, {
+            candidate: candidate.candidate,
+            sdpMid: candidate.sdpMid ?? '0',
+            sdpMLineIndex: candidate.sdpMLineIndex ?? 0,
+          });
+        } catch {
+          // Ignore benign candidate race conditions while closing
+        }
+      }
+      return;
+    }
+
     const slot = this.resolveSlotForIceCandidate(senderId, senderRole);
 
     if (!slot) {

@@ -1,19 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CapturePreset, RoomParticipant, ServerToClientMessage } from '@ssp/shared';
 import type { DesktopAudioChoice } from '../services/nativeAudio';
+import {
+  isNativeBroadcasterSupported,
+  type NativeBroadcastStats,
+  type NativeQualityOptions,
+} from '../services/nativeBroadcaster';
 import { SignalingClient, type ConnectionState } from '../services/signalingClient';
-import { WebRTCManager, type CaptureSurface, type StreamStats } from '../services/webrtcManager';
+import {
+  WebRTCManager,
+  type CaptureSurface,
+  type NativeShareRequest,
+  type StreamStats,
+} from '../services/webrtcManager';
 
 export interface RoomSessionState {
   connectionState: ConnectionState;
   roomId: string;
   selfId: string;
   participants: RoomParticipant[];
+  nativeBroadcasterAvailable: boolean;
   isSharing: boolean;
+  isNativeBroadcasting: boolean;
+  activeSourceId: string | null;
+  activeSourceTitle: string | null;
   hasLocalAudio: boolean;
   localAudioLabel: string | null;
   captureSurface: CaptureSurface | null;
   activeViewerCount: number;
+  broadcastStats: NativeBroadcastStats | null;
   watchingBroadcasterId: string | null;
   remoteStream: MediaStream | null;
   hasRemoteAudio: boolean;
@@ -23,7 +38,10 @@ export interface RoomSessionState {
 
 export interface RoomSessionActions {
   startSharing: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
+  startNativeSharing: (request: NativeShareRequest) => Promise<boolean>;
   changeSource: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
+  changeNativeSource: (request: NativeShareRequest) => Promise<boolean>;
+  updateNativeQuality: (options: NativeQualityOptions) => Promise<void>;
   switchDesktopAudioSource: (audioChoice: DesktopAudioChoice) => Promise<boolean>;
   stopSharing: () => void;
   watchBroadcaster: (broadcasterId: string) => void;
@@ -38,11 +56,16 @@ export function useRoomSession(
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
   const [selfId, setSelfId] = useState('');
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
+  const [nativeBroadcasterAvailable, setNativeBroadcasterAvailable] = useState(false);
   const [isSharing, setIsSharing] = useState(false);
+  const [isNativeBroadcasting, setIsNativeBroadcasting] = useState(false);
+  const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
+  const [activeSourceTitle, setActiveSourceTitle] = useState<string | null>(null);
   const [hasLocalAudio, setHasLocalAudio] = useState(false);
   const [localAudioLabel, setLocalAudioLabel] = useState<string | null>(null);
   const [captureSurface, setCaptureSurface] = useState<CaptureSurface | null>(null);
   const [activeViewerCount, setActiveViewerCount] = useState(0);
+  const [broadcastStats, setBroadcastStats] = useState<NativeBroadcastStats | null>(null);
   const [watchingBroadcasterId, setWatchingBroadcasterId] = useState<string | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [hasRemoteAudio, setHasRemoteAudio] = useState(false);
@@ -51,6 +74,18 @@ export function useRoomSession(
 
   const signalingRef = useRef<SignalingClient | null>(null);
   const webrtcRef = useRef<WebRTCManager | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void isNativeBroadcasterSupported().then((supported) => {
+      if (active) {
+        setNativeBroadcasterAvailable(supported);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const signaling = new SignalingClient({
@@ -141,10 +176,14 @@ export function useRoomSession(
       onClose: () => {
         webrtcRef.current?.destroy();
         setIsSharing(false);
+        setIsNativeBroadcasting(false);
+        setActiveSourceId(null);
+        setActiveSourceTitle(null);
         setHasLocalAudio(false);
         setLocalAudioLabel(null);
         setCaptureSurface(null);
         setActiveViewerCount(0);
+        setBroadcastStats(null);
         setWatchingBroadcasterId(null);
         setRemoteStream(null);
         setHasRemoteAudio(false);
@@ -156,8 +195,11 @@ export function useRoomSession(
       sendSignal: (msg) => {
         signaling.send(msg);
       },
-      onSharingChange: (sharing, viewerCount, hasAudio, surface, audioLabel) => {
+      onSharingChange: (sharing, viewerCount, hasAudio, surface, audioLabel, meta) => {
         setIsSharing(sharing);
+        setIsNativeBroadcasting(Boolean(meta?.isNative));
+        setActiveSourceId(meta?.sourceId ?? null);
+        setActiveSourceTitle(meta?.sourceTitle ?? null);
         setHasLocalAudio(hasAudio);
         setLocalAudioLabel(audioLabel);
         setCaptureSurface(surface);
@@ -170,6 +212,9 @@ export function useRoomSession(
       },
       onStreamStatsChange: (stats) => {
         setStreamStats(stats);
+      },
+      onBroadcastStatsChange: (stats) => {
+        setBroadcastStats(stats);
       },
       onError: (msg) => {
         setErrorMessage(msg);
@@ -203,6 +248,14 @@ export function useRoomSession(
     [],
   );
 
+  const startNativeSharing = useCallback(
+    async (request: NativeShareRequest): Promise<boolean> => {
+      setErrorMessage(null);
+      return (await webrtcRef.current?.startNativeSharing(request)) ?? false;
+    },
+    [],
+  );
+
   const changeSource = useCallback(
     async (presetId: CapturePreset['id'], audioChoice: DesktopAudioChoice = { kind: 'auto' }) => {
       setErrorMessage(null);
@@ -210,6 +263,18 @@ export function useRoomSession(
     },
     [],
   );
+
+  const changeNativeSource = useCallback(
+    async (request: NativeShareRequest): Promise<boolean> => {
+      setErrorMessage(null);
+      return (await webrtcRef.current?.changeNativeSource(request)) ?? false;
+    },
+    [],
+  );
+
+  const updateNativeQuality = useCallback(async (options: NativeQualityOptions) => {
+    await webrtcRef.current?.updateNativeQuality(options);
+  }, []);
 
   const switchDesktopAudioSource = useCallback(
     async (audioChoice: DesktopAudioChoice): Promise<boolean> => {
@@ -241,18 +306,26 @@ export function useRoomSession(
     roomId,
     selfId,
     participants,
+    nativeBroadcasterAvailable,
     isSharing,
+    isNativeBroadcasting,
+    activeSourceId,
+    activeSourceTitle,
     hasLocalAudio,
     localAudioLabel,
     captureSurface,
     activeViewerCount,
+    broadcastStats,
     watchingBroadcasterId,
     remoteStream,
     hasRemoteAudio,
     streamStats,
     errorMessage,
     startSharing,
+    startNativeSharing,
     changeSource,
+    changeNativeSource,
+    updateNativeQuality,
     switchDesktopAudioSource,
     stopSharing,
     watchBroadcaster,
