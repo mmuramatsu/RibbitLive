@@ -1,0 +1,1280 @@
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::thread::{self, JoinHandle as StdJoinHandle};
+use std::time::{Duration, Instant};
+
+use libwebrtc::audio_frame::AudioFrame;
+use libwebrtc::audio_source::native::NativeAudioSource;
+use libwebrtc::audio_source::AudioSourceOptions;
+use libwebrtc::audio_track::RtcAudioTrack;
+use libwebrtc::ice_candidate::IceCandidate;
+use libwebrtc::media_stream_track::MediaStreamTrack;
+use libwebrtc::peer_connection::{
+    BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
+};
+use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+use libwebrtc::peer_connection_factory::{
+    ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
+};
+use libwebrtc::rtp_parameters::{DegradationPreference, RtpCodecCapability};
+use libwebrtc::rtp_sender::{RtpSender, VideoEncoderBackend};
+use libwebrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
+use libwebrtc::session_description::{SdpType, SessionDescription};
+use libwebrtc::stats::{IceCandidatePairState, QualityLimitationReason, RtcStats};
+use libwebrtc::video_codec::VideoCodec;
+use libwebrtc::video_frame::{I420Buffer, VideoFrame};
+use libwebrtc::video_source::native::NativeVideoSource;
+use libwebrtc::video_source::VideoResolution;
+use libwebrtc::video_track::RtcVideoTrack;
+use libwebrtc::MediaType;
+
+use crate::audio::{self, CaptureHandle as AudioCaptureHandle, LoopbackTarget};
+
+use super::capture::{compute_scaled_dimensions, CaptureLimits, CaptureMetrics, CaptureSession};
+use super::signaling::{
+    enhance_opus_sdp, CaptureSourceKind, NativeAudioChoice, NativeAudioStatus,
+    NativeBroadcastStats, NativeChangeSourceOptions, NativeIceCandidateDto, NativeIceServer,
+    NativeQualityOptions, NativeSignalEvent, NativeStartOptions, NativeStartResult,
+    NativeViewerStats,
+};
+use super::sources::resolve_source_target;
+
+const STREAM_ID: &str = "ssp-native-stream";
+const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
+/// 10 ms at 48 kHz stereo = 480 frames * 2 channels = 960 i16 samples.
+const AUDIO_10MS_SAMPLES: usize = (audio::SAMPLE_RATE as usize / 100) * (audio::CHANNELS as usize);
+/// Cap queued audio at 80 ms (8 * 10 ms) to keep A/V latency tight without clock drift.
+const AUDIO_MAX_QUEUED_SAMPLES: usize = AUDIO_10MS_SAMPLES * 8;
+
+pub type EventSink = Arc<dyn Fn(NativeSignalEvent) + Send + Sync>;
+
+/// Interruptible stop signal backed by a `Condvar` so worker threads wake in < 0.1 ms on shutdown.
+struct StopSignal {
+    stopped: StdMutex<bool>,
+    cv: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: StdMutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn trigger(&self) {
+        if let Ok(mut guard) = self.stopped.lock() {
+            *guard = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Waits for `duration` or returns `true` immediately if stop has been triggered.
+    fn wait_timeout(&self, duration: Duration) -> bool {
+        let Ok(guard) = self.stopped.lock() else {
+            return true;
+        };
+        if *guard {
+            return true;
+        }
+        let Ok((guard, _)) = self.cv.wait_timeout(guard, duration) else {
+            return true;
+        };
+        *guard
+    }
+}
+
+struct ViewerSlot {
+    pc: PeerConnection,
+    video_sender: RtpSender,
+    pending_ice: Vec<IceCandidate>,
+    has_remote_desc: bool,
+    last_bytes_sent: u64,
+    last_stats_at: Instant,
+}
+
+struct BroadcastSession {
+    source_id: String,
+    source_kind: CaptureSourceKind,
+    source_title: String,
+    source_app_name: Option<String>,
+    source_pid: Option<u32>,
+    video_source: NativeVideoSource,
+    video_track: RtcVideoTrack,
+    audio_track: RtcAudioTrack,
+    audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>>,
+    audio_pacer_stop: Arc<StopSignal>,
+    audio_pacer_thread: Option<StdJoinHandle<()>>,
+    audio_capture: Option<AudioCaptureHandle>,
+    audio_choice: NativeAudioChoice,
+    has_audio: bool,
+    audio_label: Option<String>,
+    video_capture: Option<CaptureSession>,
+    limits: CaptureLimits,
+    metrics: CaptureMetrics,
+    last_frame: Arc<StdMutex<Option<VideoFrame<I420Buffer>>>>,
+    keepalive_stop: Arc<StopSignal>,
+    keepalive_thread: Option<StdJoinHandle<()>>,
+    viewer_count_atomic: Arc<AtomicUsize>,
+    content_hint: String,
+    bitrate_kbps: u32,
+    codec: Option<String>,
+    ice_servers: Vec<NativeIceServer>,
+    viewers: HashMap<String, ViewerSlot>,
+    last_cap_frames: u64,
+    last_buf_us: u64,
+    last_yuv_us: u64,
+    last_stats_sample_at: Instant,
+}
+
+impl BroadcastSession {
+    fn shutdown(mut self) {
+        // 1. Stop all producers deterministically and join their threads BEFORE closing PCs
+        //    or dropping WebRTC tracks/sources.
+        self.keepalive_stop.trigger();
+        if let Some(handle) = self.keepalive_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(cap) = self.video_capture.take() {
+            cap.stop();
+        }
+        if let Some(audio_cap) = self.audio_capture.take() {
+            audio_cap.stop();
+        }
+        self.audio_pacer_stop.trigger();
+        if let Some(handle) = self.audio_pacer_thread.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut q) = self.audio_pcm_queue.lock() {
+            q.clear();
+        }
+
+        // 2. Close every viewer PeerConnection cleanly.
+        for (_, slot) in self.viewers.drain() {
+            close_peer_connection(&slot.pc);
+        }
+        self.viewer_count_atomic.store(0, Ordering::SeqCst);
+    }
+}
+
+fn close_peer_connection(pc: &PeerConnection) {
+    pc.on_ice_candidate(None);
+    pc.on_connection_state_change(None);
+    pc.on_ice_connection_state_change(None);
+    pc.close();
+}
+
+fn format_pc_state(state: PeerConnectionState) -> &'static str {
+    match state {
+        PeerConnectionState::New => "new",
+        PeerConnectionState::Connecting => "connecting",
+        PeerConnectionState::Connected => "connected",
+        PeerConnectionState::Disconnected => "disconnected",
+        PeerConnectionState::Failed => "failed",
+        PeerConnectionState::Closed => "closed",
+    }
+}
+
+fn format_quality_limitation(reason: QualityLimitationReason) -> &'static str {
+    match reason {
+        QualityLimitationReason::None => "none",
+        QualityLimitationReason::Cpu => "cpu",
+        QualityLimitationReason::Bandwidth => "bandwidth",
+        QualityLimitationReason::Other => "other",
+    }
+}
+
+fn format_audio_label(
+    mode: &str,
+    target_label: Option<&str>,
+    target_pid: Option<u32>,
+) -> String {
+    match mode {
+        "app-loopback" => match target_label {
+            Some(label) if !label.trim().is_empty() => format!("{label} (app only)"),
+            _ => format!("PID {} (app only)", target_pid.unwrap_or(0)),
+        },
+        "process-loopback" => "System (no echo)".to_string(),
+        _ => "System audio".to_string(),
+    }
+}
+
+fn degradation_for_hint(content_hint: &str) -> DegradationPreference {
+    if content_hint.eq_ignore_ascii_case("motion") {
+        DegradationPreference::Balanced
+    } else {
+        DegradationPreference::MaintainResolution
+    }
+}
+
+fn select_preferred_video_codecs(
+    factory: &PeerConnectionFactory,
+    requested_codec: Option<&str>,
+    max_fps: u32,
+    content_hint: &str,
+) -> Vec<RtpCodecCapability> {
+    let caps = factory.get_rtp_sender_capabilities(MediaType::Video);
+    if caps.codecs.is_empty() {
+        return Vec::new();
+    }
+
+    let hw_codecs = factory.video_encoder_codecs(VideoEncoderBackend::Hardware);
+    let preferred_mime = match requested_codec
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("vp8") => "video/vp8",
+        Some("vp9") => "video/vp9",
+        Some("h264") => "video/h264",
+        Some("av1") => "video/av1",
+        _ => {
+            if hw_codecs.contains(&VideoCodec::H264) {
+                "video/h264"
+            } else if max_fps <= 30 && !content_hint.eq_ignore_ascii_case("motion") {
+                "video/vp9"
+            } else {
+                // Phase 0 confirmed libvpx VP8 holds 60 fps @ ~5.5 ms encode time.
+                "video/vp8"
+            }
+        }
+    };
+
+    let mut primary = Vec::new();
+    let mut rest = Vec::new();
+    for codec in caps.codecs {
+        if codec.mime_type.eq_ignore_ascii_case(preferred_mime) {
+            primary.push(codec);
+        } else {
+            rest.push(codec);
+        }
+    }
+
+    if primary.is_empty() {
+        rest
+    } else {
+        primary.extend(rest);
+        primary
+    }
+}
+
+fn build_rtc_config(ice_servers: &[NativeIceServer]) -> RtcConfiguration {
+    let mut cfg = RtcConfiguration::default();
+    cfg.continual_gathering_policy = ContinualGatheringPolicy::GatherContinually;
+    cfg.ice_transport_type = IceTransportsType::All;
+
+    if ice_servers.is_empty() {
+        cfg.ice_servers = vec![IceServer {
+            urls: vec![DEFAULT_STUN_URL.to_string()],
+            username: String::new(),
+            password: String::new(),
+        }];
+    } else {
+        cfg.ice_servers = ice_servers
+            .iter()
+            .filter(|s| !s.urls.is_empty())
+            .map(|s| IceServer {
+                urls: s.urls.clone(),
+                username: s.username.clone().unwrap_or_default(),
+                password: s.password.clone().unwrap_or_default(),
+            })
+            .collect();
+    }
+
+    cfg
+}
+
+fn apply_video_sender_params(
+    pc: &PeerConnection,
+    sender: &RtpSender,
+    bitrate_kbps: u32,
+    max_fps: u32,
+    content_hint: &str,
+) {
+    let bitrate_bps = u64::from(bitrate_kbps.clamp(500, 25_000)) * 1000;
+    let mut params = sender.parameters();
+    params.set_degradation_preference(degradation_for_hint(content_hint));
+    for enc in &mut params.encodings {
+        enc.max_bitrate = Some(bitrate_bps);
+        enc.max_framerate = Some(f64::from(max_fps.clamp(1, 120)));
+    }
+    let _ = sender.set_parameters(params);
+
+    let _ = pc.set_bitrate(BitrateSettings {
+        min_bitrate_bps: Some(300_000.min(bitrate_bps)),
+        start_bitrate_bps: Some((bitrate_bps / 2).max(500_000).min(bitrate_bps)),
+        max_bitrate_bps: Some(bitrate_bps),
+    });
+}
+
+pub struct NativeBroadcaster {
+    factory: Option<PeerConnectionFactory>,
+    session: Option<BroadcastSession>,
+    event_sink: Option<EventSink>,
+}
+
+impl Default for NativeBroadcaster {
+    fn default() -> Self {
+        Self {
+            factory: None,
+            session: None,
+            event_sink: None,
+        }
+    }
+}
+
+impl Drop for NativeBroadcaster {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.shutdown();
+        }
+    }
+}
+
+impl NativeBroadcaster {
+    fn ensure_factory(&mut self) -> PeerConnectionFactory {
+        if let Some(ref factory) = self.factory {
+            return factory.clone();
+        }
+        let factory = PeerConnectionFactory::default();
+        // Keep synthetic ADM mode: never open microphone or Windows 7.1 playback device.
+        factory.set_adm_recording_enabled(false);
+        factory.set_adm_playout_enabled(false);
+        self.factory = Some(factory.clone());
+        factory
+    }
+
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn start_broadcast(
+        &mut self,
+        opts: NativeStartOptions,
+        event_sink: EventSink,
+    ) -> Result<NativeStartResult, String> {
+        let own_pid = std::process::id();
+        let target = resolve_source_target(&opts.source_id, own_pid)?;
+
+        // Tear down any previous active broadcast before creating the new one.
+        if let Some(old) = self.session.take() {
+            old.shutdown();
+        }
+        self.event_sink = Some(Arc::clone(&event_sink));
+
+        let factory = self.ensure_factory();
+        let (src_w, src_h) = target.dimensions();
+        let max_fps = opts.max_fps.clamp(1, 120);
+        let bitrate_kbps = opts.bitrate_kbps.clamp(500, 25_000);
+        let (init_w, init_h) =
+            compute_scaled_dimensions(src_w.max(64), src_h.max(64), opts.max_width, opts.max_height);
+
+        let video_source = NativeVideoSource::new(
+            VideoResolution {
+                width: init_w,
+                height: init_h,
+            },
+            true, // is_screencast
+        );
+        let video_track = factory.create_video_track("ssp-native-video", video_source.clone());
+
+        // Use queue_size_ms = 0 (direct synchronous 10 ms fast path). This avoids both
+        // extra C++ double-buffering latency and webrtc-sys's InternalSource RepeatingTask
+        // member destruction race, while our own Rust pacer thread joins deterministically.
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            },
+            audio::SAMPLE_RATE,
+            u32::from(audio::CHANNELS),
+            0,
+        );
+        let audio_track = factory.create_audio_track("ssp-native-audio", audio_source.clone());
+
+        let audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(AUDIO_MAX_QUEUED_SAMPLES)));
+        let audio_pacer_stop = StopSignal::new();
+        let pacer_queue = Arc::clone(&audio_pcm_queue);
+        let pacer_stop = Arc::clone(&audio_pacer_stop);
+        let pacer_source = audio_source.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let audio_pacer_thread = thread::Builder::new()
+            .name("ssp-audio-pacer".to_string())
+            .spawn(move || {
+                let mut frame_samples = vec![0i16; AUDIO_10MS_SAMPLES];
+                let silence = vec![0i16; AUDIO_10MS_SAMPLES];
+                let start = Instant::now();
+                let mut tick: u64 = 0;
+
+                loop {
+                    tick += 1;
+                    let target_at = start + Duration::from_millis(tick * 10);
+                    let wait = target_at.saturating_duration_since(Instant::now());
+                    if wait > Duration::ZERO && pacer_stop.wait_timeout(wait) {
+                        break;
+                    } else if pacer_stop.wait_timeout(Duration::ZERO) {
+                        break;
+                    }
+
+                    let has_samples = if let Ok(mut q) = pacer_queue.lock() {
+                        if q.len() >= AUDIO_10MS_SAMPLES {
+                            for sample in frame_samples.iter_mut() {
+                                *sample = q.pop_front().unwrap_or(0);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    let slice = if has_samples {
+                        &frame_samples[..]
+                    } else {
+                        &silence[..]
+                    };
+
+                    let frame = AudioFrame {
+                        data: Cow::Borrowed(slice),
+                        sample_rate: audio::SAMPLE_RATE,
+                        num_channels: u32::from(audio::CHANNELS),
+                        samples_per_channel: (AUDIO_10MS_SAMPLES / (audio::CHANNELS as usize)) as u32,
+                    };
+                    // Fast path (queue_size_ms = 0) completes synchronously without blocking.
+                    let _ = rt_handle.block_on(pacer_source.capture_frame(&frame));
+                }
+            })
+            .map_err(|e| format!("Failed to spawn audio pacer thread: {e}"))?;
+
+        let limits = CaptureLimits::new(opts.max_width, opts.max_height, max_fps);
+        let metrics = CaptureMetrics::new();
+        let last_frame: Arc<StdMutex<Option<VideoFrame<I420Buffer>>>> =
+            Arc::new(StdMutex::new(None));
+        let viewer_count_atomic = Arc::new(AtomicUsize::new(0));
+
+        let on_closed_sink = Arc::clone(&event_sink);
+        let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            (on_closed_sink)(NativeSignalEvent::CaptureEnded {
+                reason: "The shared window was closed.".to_string(),
+            });
+        });
+
+        let video_capture = match CaptureSession::start(
+            &target,
+            video_source.clone(),
+            limits.clone(),
+            metrics.clone(),
+            Arc::clone(&last_frame),
+            on_closed,
+        ) {
+            Ok(cap) => cap,
+            Err(err) => {
+                audio_pacer_stop.trigger();
+                let _ = audio_pacer_thread.join();
+                return Err(err);
+            }
+        };
+
+        // Static-screen keepalive: if WGC has no pixel changes for >= 500 ms while viewers are
+        // connected, re-push the latest I420 frame (zero-copy) so late-joining viewers render fast.
+        let keepalive_stop = StopSignal::new();
+        let ka_stop = Arc::clone(&keepalive_stop);
+        let ka_viewers = Arc::clone(&viewer_count_atomic);
+        let ka_metrics = metrics.clone();
+        let ka_last_frame = Arc::clone(&last_frame);
+        let ka_source = video_source.clone();
+        let keepalive_thread = thread::Builder::new()
+            .name("ssp-video-keepalive".to_string())
+            .spawn(move || {
+                while !ka_stop.wait_timeout(Duration::from_millis(500)) {
+                    if ka_viewers.load(Ordering::Relaxed) == 0 {
+                        continue;
+                    }
+                    let now_ms = ka_metrics.elapsed_ms();
+                    let last_ms = ka_metrics.last_frame_epoch_ms.load(Ordering::Relaxed);
+                    if last_ms > 0 && now_ms.saturating_sub(last_ms) >= 500 {
+                        if let Ok(mut guard) = ka_last_frame.lock() {
+                            if let Some(ref mut vf) = *guard {
+                                vf.timestamp_us = ka_metrics.elapsed_us();
+                                ka_source.capture_frame(vf);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let mut session = BroadcastSession {
+            source_id: opts.source_id.clone(),
+            source_kind: target.kind(),
+            source_title: target.title().to_string(),
+            source_app_name: target.app_name().map(ToOwned::to_owned),
+            source_pid: target.pid(),
+            video_source,
+            video_track,
+            audio_track,
+            audio_pcm_queue,
+            audio_pacer_stop,
+            audio_pacer_thread: Some(audio_pacer_thread),
+            audio_capture: None,
+            audio_choice: opts.audio_choice.clone(),
+            has_audio: false,
+            audio_label: None,
+            video_capture: Some(video_capture),
+            limits,
+            metrics,
+            last_frame,
+            keepalive_stop,
+            keepalive_thread,
+            viewer_count_atomic,
+            content_hint: opts.content_hint,
+            bitrate_kbps,
+            codec: opts.codec,
+            ice_servers: opts.ice_servers,
+            viewers: HashMap::new(),
+            last_cap_frames: 0,
+            last_buf_us: 0,
+            last_yuv_us: 0,
+            last_stats_sample_at: Instant::now(),
+        };
+
+        let audio_status = apply_audio_choice(&mut session, opts.audio_choice, own_pid);
+
+        let result = NativeStartResult {
+            source_id: session.source_id.clone(),
+            source_kind: session.source_kind,
+            source_title: session.source_title.clone(),
+            width: init_w,
+            height: init_h,
+            has_audio: audio_status.has_audio,
+            audio_label: audio_status.audio_label,
+            audio_warning: audio_status.audio_warning,
+        };
+
+        self.session = Some(session);
+        Ok(result)
+    }
+
+    pub fn change_source(
+        &mut self,
+        opts: NativeChangeSourceOptions,
+    ) -> Result<NativeStartResult, String> {
+        let own_pid = std::process::id();
+        let target = resolve_source_target(&opts.source_id, own_pid)?;
+
+        let event_sink = self
+            .event_sink
+            .clone()
+            .ok_or_else(|| "Broadcast event sink unavailable.".to_string())?;
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| "No active native broadcast.".to_string())?;
+
+        if let (Some(w), Some(h)) = (opts.max_width, opts.max_height) {
+            let fps = opts
+                .max_fps
+                .unwrap_or_else(|| session.limits.max_fps.load(Ordering::Relaxed));
+            session.limits.update(w, h, fps);
+        } else if let Some(fps) = opts.max_fps {
+            session.limits.max_fps.store(fps.clamp(1, 120), Ordering::Relaxed);
+        }
+
+        if let Some(hint) = opts.content_hint {
+            session.content_hint = hint;
+        }
+        if let Some(kbps) = opts.bitrate_kbps {
+            session.bitrate_kbps = kbps.clamp(500, 25_000);
+        }
+
+        // Stop old WGC session (intentional_stop = true prevents spurious CaptureEnded)
+        // and immediately start the new WGC session targeting the SAME NativeVideoSource.
+        if let Some(old_cap) = session.video_capture.take() {
+            old_cap.stop();
+        }
+        if let Ok(mut cached) = session.last_frame.lock() {
+            *cached = None;
+        }
+
+        let on_closed_sink = Arc::clone(&event_sink);
+        let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            (on_closed_sink)(NativeSignalEvent::CaptureEnded {
+                reason: "The shared window was closed.".to_string(),
+            });
+        });
+
+        let new_cap = CaptureSession::start(
+            &target,
+            session.video_source.clone(),
+            session.limits.clone(),
+            session.metrics.clone(),
+            Arc::clone(&session.last_frame),
+            on_closed,
+        )?;
+
+        session.video_capture = Some(new_cap);
+        session.source_id = opts.source_id;
+        session.source_kind = target.kind();
+        session.source_title = target.title().to_string();
+        session.source_app_name = target.app_name().map(ToOwned::to_owned);
+        session.source_pid = target.pid();
+
+        // Update bitrate / FPS / degradation across all connected viewers live.
+        let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
+        for slot in session.viewers.values() {
+            apply_video_sender_params(
+                &slot.pc,
+                &slot.video_sender,
+                session.bitrate_kbps,
+                max_fps,
+                &session.content_hint,
+            );
+        }
+
+        // Re-apply audio choice if provided or if currently in Auto mode (so switching from
+        // Monitor -> VLC automatically isolates VLC's audio, and VLC -> Monitor switches to System).
+        let next_audio_choice = opts
+            .audio_choice
+            .unwrap_or_else(|| session.audio_choice.clone());
+        let audio_status = if matches!(next_audio_choice, NativeAudioChoice::Auto)
+            || next_audio_choice != session.audio_choice
+        {
+            apply_audio_choice(session, next_audio_choice, own_pid)
+        } else {
+            NativeAudioStatus {
+                has_audio: session.has_audio,
+                audio_label: session.audio_label.clone(),
+                audio_warning: None,
+            }
+        };
+
+        let (src_w, src_h) = target.dimensions();
+        let (out_w, out_h) = compute_scaled_dimensions(
+            src_w.max(64),
+            src_h.max(64),
+            session.limits.max_width.load(Ordering::Relaxed),
+            session.limits.max_height.load(Ordering::Relaxed),
+        );
+
+        Ok(NativeStartResult {
+            source_id: session.source_id.clone(),
+            source_kind: session.source_kind,
+            source_title: session.source_title.clone(),
+            width: out_w,
+            height: out_h,
+            has_audio: audio_status.has_audio,
+            audio_label: audio_status.audio_label,
+            audio_warning: audio_status.audio_warning,
+        })
+    }
+
+    pub fn update_quality(&mut self, opts: NativeQualityOptions) -> Result<(), String> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| "No active native broadcast.".to_string())?;
+
+        let cur_w = session.limits.max_width.load(Ordering::Relaxed);
+        let cur_h = session.limits.max_height.load(Ordering::Relaxed);
+        let cur_fps = session.limits.max_fps.load(Ordering::Relaxed);
+
+        let next_w = opts.max_width.unwrap_or(cur_w);
+        let next_h = opts.max_height.unwrap_or(cur_h);
+        let next_fps = opts.max_fps.unwrap_or(cur_fps).clamp(1, 120);
+        session.limits.update(next_w, next_h, next_fps);
+
+        if let Some(hint) = opts.content_hint {
+            session.content_hint = hint;
+        }
+        if let Some(kbps) = opts.bitrate_kbps {
+            session.bitrate_kbps = kbps.clamp(500, 25_000);
+        }
+
+        for slot in session.viewers.values() {
+            apply_video_sender_params(
+                &slot.pc,
+                &slot.video_sender,
+                session.bitrate_kbps,
+                next_fps,
+                &session.content_hint,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_audio_source(
+        &mut self,
+        choice: NativeAudioChoice,
+    ) -> Result<NativeAudioStatus, String> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| "No active native broadcast.".to_string())?;
+        let status = apply_audio_choice(session, choice, std::process::id());
+        if let Some(ref sink) = self.event_sink {
+            (sink)(NativeSignalEvent::AudioChanged {
+                has_audio: status.has_audio,
+                audio_label: status.audio_label.clone(),
+            });
+        }
+        Ok(status)
+    }
+
+    pub async fn add_viewer(&mut self, viewer_id: String) -> Result<usize, String> {
+        let factory = self.ensure_factory();
+        let event_sink = self
+            .event_sink
+            .clone()
+            .ok_or_else(|| "Broadcast event sink unavailable.".to_string())?;
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| "No active native broadcast.".to_string())?;
+
+        if let Some(old) = session.viewers.remove(&viewer_id) {
+            close_peer_connection(&old.pc);
+        }
+
+        let cfg = build_rtc_config(&session.ice_servers);
+        let pc = factory
+            .create_peer_connection(cfg)
+            .map_err(|e| format!("create_peer_connection failed: {e:?}"))?;
+
+        let video_transceiver = pc
+            .add_transceiver(
+                MediaStreamTrack::Video(session.video_track.clone()),
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: vec![STREAM_ID.to_string()],
+                    send_encodings: Vec::new(),
+                },
+            )
+            .map_err(|e| format!("add_transceiver(video) failed: {e:?}"))?;
+
+        let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
+        let preferred_codecs = select_preferred_video_codecs(
+            &factory,
+            session.codec.as_deref(),
+            max_fps,
+            &session.content_hint,
+        );
+        if !preferred_codecs.is_empty() {
+            let _ = video_transceiver.set_codec_preferences(preferred_codecs);
+        }
+
+        let video_sender = video_transceiver.sender();
+        video_sender.set_video_encoder_backend(VideoEncoderBackend::Auto);
+        apply_video_sender_params(
+            &pc,
+            &video_sender,
+            session.bitrate_kbps,
+            max_fps,
+            &session.content_hint,
+        );
+
+        let audio_transceiver = pc
+            .add_transceiver(
+                MediaStreamTrack::Audio(session.audio_track.clone()),
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: vec![STREAM_ID.to_string()],
+                    send_encodings: Vec::new(),
+                },
+            )
+            .map_err(|e| format!("add_transceiver(audio) failed: {e:?}"))?;
+        let audio_sender = audio_transceiver.sender();
+        let mut audio_params = audio_sender.parameters();
+        for enc in &mut audio_params.encodings {
+            enc.max_bitrate = Some(128_000);
+        }
+        let _ = audio_sender.set_parameters(audio_params);
+
+        let sink_ice = Arc::clone(&event_sink);
+        let viewer_ice = viewer_id.clone();
+        pc.on_ice_candidate(Some(Box::new(move |cand| {
+            (sink_ice)(NativeSignalEvent::IceCandidate {
+                viewer_id: viewer_ice.clone(),
+                candidate: NativeIceCandidateDto {
+                    candidate: cand.candidate(),
+                    sdp_mid: Some(cand.sdp_mid()),
+                    sdp_mline_index: Some(cand.sdp_mline_index()),
+                },
+            });
+        })));
+
+        let sink_state = Arc::clone(&event_sink);
+        let viewer_state = viewer_id.clone();
+        let count_atomic = Arc::clone(&session.viewer_count_atomic);
+        pc.on_connection_state_change(Some(Box::new(move |state| {
+            (sink_state)(NativeSignalEvent::ViewerState {
+                viewer_id: viewer_state.clone(),
+                state: format_pc_state(state).to_string(),
+                viewer_count: count_atomic.load(Ordering::Relaxed),
+            });
+        })));
+
+        let raw_offer = pc
+            .create_offer(OfferOptions::default())
+            .await
+            .map_err(|e| format!("create_offer failed: {e:?}"))?;
+        let raw_sdp = raw_offer.to_string();
+        let enhanced_sdp = enhance_opus_sdp(&raw_sdp);
+
+        let final_sdp = match SessionDescription::parse(&enhanced_sdp, SdpType::Offer) {
+            Ok(desc) => match pc.set_local_description(desc).await {
+                Ok(()) => enhanced_sdp,
+                Err(_) => {
+                    pc.set_local_description(raw_offer)
+                        .await
+                        .map_err(|e| format!("set_local_description failed: {e:?}"))?;
+                    raw_sdp
+                }
+            },
+            Err(_) => {
+                pc.set_local_description(raw_offer)
+                    .await
+                    .map_err(|e| format!("set_local_description failed: {e:?}"))?;
+                raw_sdp
+            }
+        };
+
+        session.viewers.insert(
+            viewer_id.clone(),
+            ViewerSlot {
+                pc,
+                video_sender,
+                pending_ice: Vec::new(),
+                has_remote_desc: false,
+                last_bytes_sent: 0,
+                last_stats_at: Instant::now(),
+            },
+        );
+        let count = session.viewers.len();
+        session.viewer_count_atomic.store(count, Ordering::SeqCst);
+
+        (event_sink)(NativeSignalEvent::Offer {
+            viewer_id,
+            sdp: final_sdp,
+        });
+
+        Ok(count)
+    }
+
+    pub async fn handle_answer(&mut self, viewer_id: &str, sdp: &str) -> Result<(), String> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let Some(slot) = session.viewers.get_mut(viewer_id) else {
+            return Ok(());
+        };
+
+        let enhanced = enhance_opus_sdp(sdp);
+        let parsed = SessionDescription::parse(&enhanced, SdpType::Answer)
+            .or_else(|_| SessionDescription::parse(sdp, SdpType::Answer))
+            .map_err(|e| format!("Invalid answer SDP: {e:?}"))?;
+
+        slot.pc
+            .set_remote_description(parsed)
+            .await
+            .map_err(|e| format!("set_remote_description failed: {e:?}"))?;
+        slot.has_remote_desc = true;
+
+        for cand in slot.pending_ice.drain(..) {
+            let _ = slot.pc.add_ice_candidate(cand).await;
+        }
+
+        // Re-push latest cached frame so a newly-answered viewer renders immediately even on a
+        // completely static desktop.
+        if let Ok(mut guard) = session.last_frame.lock() {
+            if let Some(ref mut vf) = *guard {
+                vf.timestamp_us = session.metrics.elapsed_us();
+                session.video_source.capture_frame(vf);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn handle_ice(
+        &mut self,
+        viewer_id: &str,
+        cand_dto: NativeIceCandidateDto,
+    ) -> Result<(), String> {
+        if cand_dto.candidate.trim().is_empty() {
+            return Ok(());
+        }
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let Some(slot) = session.viewers.get_mut(viewer_id) else {
+            return Ok(());
+        };
+
+        let sdp_mid = cand_dto.sdp_mid.as_deref().unwrap_or("0");
+        let mline = cand_dto.sdp_mline_index.unwrap_or(0);
+        let Ok(cand) = IceCandidate::parse(sdp_mid, mline, &cand_dto.candidate) else {
+            return Ok(());
+        };
+
+        if slot.has_remote_desc {
+            let _ = slot.pc.add_ice_candidate(cand).await;
+        } else {
+            slot.pending_ice.push(cand);
+        }
+        Ok(())
+    }
+
+    pub fn remove_viewer(&mut self, viewer_id: &str) -> usize {
+        let Some(session) = self.session.as_mut() else {
+            return 0;
+        };
+        if let Some(slot) = session.viewers.remove(viewer_id) {
+            close_peer_connection(&slot.pc);
+        }
+        let count = session.viewers.len();
+        session.viewer_count_atomic.store(count, Ordering::SeqCst);
+        count
+    }
+
+    pub fn stop_broadcast(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.shutdown();
+        }
+    }
+
+    pub async fn get_stats(&mut self) -> NativeBroadcastStats {
+        let Some(session) = self.session.as_mut() else {
+            return NativeBroadcastStats {
+                is_active: false,
+                source_title: String::new(),
+                capture_width: 0,
+                capture_height: 0,
+                capture_fps: 0.0,
+                readback_ms: 0.0,
+                yuv_ms: 0.0,
+                viewer_count: 0,
+                encoder_implementation: String::new(),
+                is_hardware_encoder: false,
+                total_bitrate_kbps: 0,
+                viewers: Vec::new(),
+            };
+        };
+
+        let now = Instant::now();
+        let dt_cap = now
+            .duration_since(session.last_stats_sample_at)
+            .as_secs_f64()
+            .max(0.001);
+        let cur_frames = session.metrics.frames_captured.load(Ordering::Relaxed);
+        let cur_buf_us = session.metrics.buf_total_us.load(Ordering::Relaxed);
+        let cur_yuv_us = session.metrics.yuv_total_us.load(Ordering::Relaxed);
+
+        let df = cur_frames.saturating_sub(session.last_cap_frames);
+        let capture_fps = df as f64 / dt_cap;
+        let readback_ms = if df > 0 {
+            cur_buf_us.saturating_sub(session.last_buf_us) as f64 / df as f64 / 1000.0
+        } else {
+            0.0
+        };
+        let yuv_ms = if df > 0 {
+            cur_yuv_us.saturating_sub(session.last_yuv_us) as f64 / df as f64 / 1000.0
+        } else {
+            0.0
+        };
+
+        session.last_cap_frames = cur_frames;
+        session.last_buf_us = cur_buf_us;
+        session.last_yuv_us = cur_yuv_us;
+        session.last_stats_sample_at = now;
+
+        let mut viewers_stats = Vec::with_capacity(session.viewers.len());
+        let mut total_bitrate_kbps = 0u32;
+        let mut primary_encoder = String::new();
+        let mut primary_hw = false;
+
+        for (viewer_id, slot) in session.viewers.iter_mut() {
+            let mut width = 0u32;
+            let mut height = 0u32;
+            let mut fps = 0.0f64;
+            let mut bitrate_kbps = 0u32;
+            let mut target_bitrate_kbps = 0u32;
+            let mut encoder_impl = String::new();
+            let mut is_hw = false;
+            let mut rtt_ms: Option<u32> = None;
+            let mut quality_lim = "none".to_string();
+
+            if let Ok(stats) = slot.pc.get_stats().await {
+                for st in stats {
+                    match st {
+                        RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
+                            let sample_now = Instant::now();
+                            let dt = sample_now
+                                .duration_since(slot.last_stats_at)
+                                .as_secs_f64()
+                                .max(0.001);
+                            let db = o.sent.bytes_sent.saturating_sub(slot.last_bytes_sent);
+                            bitrate_kbps = ((db as f64 * 8.0) / dt / 1000.0).round() as u32;
+                            slot.last_bytes_sent = o.sent.bytes_sent;
+                            slot.last_stats_at = sample_now;
+
+                            width = o.outbound.frame_width;
+                            height = o.outbound.frame_height;
+                            fps = o.outbound.frames_per_second;
+                            target_bitrate_kbps = (o.outbound.target_bitrate / 1000.0).round() as u32;
+                            encoder_impl = o.outbound.encoder_implementation;
+                            is_hw = o.outbound.power_efficient_encoder;
+                            quality_lim =
+                                format_quality_limitation(o.outbound.quality_limitation_reason)
+                                    .to_string();
+                        }
+                        RtcStats::CandidatePair(cp)
+                            if cp.candidate_pair.state == Some(IceCandidatePairState::Succeeded)
+                                && cp.candidate_pair.current_round_trip_time > 0.0 =>
+                        {
+                            rtt_ms = Some(
+                                (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if primary_encoder.is_empty() && !encoder_impl.is_empty() {
+                primary_encoder = encoder_impl.clone();
+                primary_hw = is_hw;
+            }
+            total_bitrate_kbps = total_bitrate_kbps.saturating_add(bitrate_kbps);
+
+            viewers_stats.push(NativeViewerStats {
+                viewer_id: viewer_id.clone(),
+                state: format_pc_state(slot.pc.connection_state()).to_string(),
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                target_bitrate_kbps,
+                encoder_implementation: encoder_impl,
+                is_hardware_encoder: is_hw,
+                rtt_ms,
+                quality_limitation: quality_lim,
+            });
+        }
+
+        NativeBroadcastStats {
+            is_active: true,
+            source_title: session.source_title.clone(),
+            capture_width: session.metrics.last_width.load(Ordering::Relaxed),
+            capture_height: session.metrics.last_height.load(Ordering::Relaxed),
+            capture_fps,
+            readback_ms,
+            yuv_ms,
+            viewer_count: session.viewers.len(),
+            encoder_implementation: primary_encoder,
+            is_hardware_encoder: primary_hw,
+            total_bitrate_kbps,
+            viewers: viewers_stats,
+        }
+    }
+}
+
+fn apply_audio_choice(
+    session: &mut BroadcastSession,
+    choice: NativeAudioChoice,
+    own_pid: u32,
+) -> NativeAudioStatus {
+    if let Some(old_cap) = session.audio_capture.take() {
+        old_cap.stop();
+    }
+    if let Ok(mut q) = session.audio_pcm_queue.lock() {
+        q.clear();
+    }
+    session.audio_choice = choice.clone();
+
+    if matches!(choice, NativeAudioChoice::Off) {
+        session.audio_track.set_enabled(false);
+        session.has_audio = false;
+        session.audio_label = None;
+        return NativeAudioStatus {
+            has_audio: false,
+            audio_label: None,
+            audio_warning: None,
+        };
+    }
+
+    let (target, display_label): (LoopbackTarget, Option<String>) = match &choice {
+        NativeAudioChoice::Auto => {
+            if session.source_kind == CaptureSourceKind::Window {
+                if let Some(pid) = session.source_pid {
+                    (
+                        LoopbackTarget::IncludeProcessTree(pid),
+                        session.source_app_name.clone(),
+                    )
+                } else {
+                    (LoopbackTarget::AllExceptSelf(own_pid), None)
+                }
+            } else {
+                (LoopbackTarget::AllExceptSelf(own_pid), None)
+            }
+        }
+        NativeAudioChoice::All => (LoopbackTarget::AllExceptSelf(own_pid), None),
+        NativeAudioChoice::App { pid, label } => (
+            LoopbackTarget::IncludeProcessTree(*pid),
+            label.clone(),
+        ),
+        NativeAudioChoice::Off => unreachable!(),
+    };
+
+    let queue_ref = Arc::clone(&session.audio_pcm_queue);
+    match audio::start_capture(target, move |raw_f32_bytes| {
+        let samples = audio::f32_bytes_to_i16(&raw_f32_bytes);
+        if let Ok(mut q) = queue_ref.lock() {
+            q.extend(samples);
+            if q.len() > AUDIO_MAX_QUEUED_SAMPLES {
+                let excess = q.len() - AUDIO_MAX_QUEUED_SAMPLES;
+                q.drain(..excess);
+            }
+            true
+        } else {
+            false
+        }
+    }) {
+        Ok((handle, fmt)) => {
+            let label = format_audio_label(fmt.mode, display_label.as_deref(), fmt.target_pid);
+            session.audio_capture = Some(handle);
+            session.audio_track.set_enabled(true);
+            session.has_audio = true;
+            session.audio_label = Some(label.clone());
+            NativeAudioStatus {
+                has_audio: true,
+                audio_label: Some(label),
+                audio_warning: None,
+            }
+        }
+        Err(err) => {
+            session.audio_track.set_enabled(false);
+            session.has_audio = false;
+            session.audio_label = None;
+            NativeAudioStatus {
+                has_audio: false,
+                audio_label: None,
+                audio_warning: Some(format!(
+                    "Sharing video without audio: native audio capture failed ({err})."
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::sources::list_capture_sources_impl;
+
+    #[tokio::test]
+    async fn broadcaster_starts_negotiates_and_tears_down_cleanly() {
+        let sources = list_capture_sources_impl(std::process::id()).expect("sources");
+        let primary = sources
+            .into_iter()
+            .find(|s| s.kind == CaptureSourceKind::Monitor)
+            .expect("at least one monitor");
+
+        let mut broadcaster = NativeBroadcaster::default();
+
+        // Cycle 20 times to verify zero leaks, crashes, or thread hangs across start/add_viewer/stop.
+        for i in 0..20 {
+            let events = Arc::new(StdMutex::new(Vec::<NativeSignalEvent>::new()));
+            let ev_clone = Arc::clone(&events);
+            let sink: EventSink = Arc::new(move |ev| {
+                if let Ok(mut list) = ev_clone.lock() {
+                    list.push(ev);
+                }
+            });
+
+            let audio_choice = if i % 4 == 0 {
+                NativeAudioChoice::All
+            } else {
+                NativeAudioChoice::Off
+            };
+
+            let res = broadcaster
+                .start_broadcast(
+                    NativeStartOptions {
+                        source_id: primary.id.clone(),
+                        max_width: 1280,
+                        max_height: 720,
+                        max_fps: 30,
+                        content_hint: "detail".to_string(),
+                        bitrate_kbps: 4000,
+                        codec: None,
+                        audio_choice: audio_choice.clone(),
+                        ice_servers: Vec::new(),
+                    },
+                    sink,
+                )
+                .expect("start_broadcast");
+
+            assert_eq!(res.source_kind, CaptureSourceKind::Monitor);
+            assert_eq!(res.has_audio, matches!(audio_choice, NativeAudioChoice::All));
+
+            let count = broadcaster
+                .add_viewer(format!("viewer-{i}"))
+                .await
+                .expect("add_viewer");
+            assert_eq!(count, 1);
+
+            let has_offer = events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, NativeSignalEvent::Offer { sdp, .. } if sdp.contains("stereo=1")));
+            assert!(has_offer, "expected SDP offer with stereo=1 Opus enhancement");
+
+            // On first cycle, also verify live quality update, live audio switch, and live
+            // source switch keep the viewer connected without dropping viewer_count.
+            if i == 0 {
+                broadcaster
+                    .update_quality(NativeQualityOptions {
+                        max_width: Some(1920),
+                        max_height: Some(1080),
+                        max_fps: Some(60),
+                        content_hint: Some("motion".to_string()),
+                        bitrate_kbps: Some(6000),
+                    })
+                    .expect("update_quality");
+
+                let switched_audio = broadcaster
+                    .set_audio_source(NativeAudioChoice::Off)
+                    .expect("set_audio_source(Off)");
+                assert!(!switched_audio.has_audio);
+
+                let switched_source = broadcaster
+                    .change_source(NativeChangeSourceOptions {
+                        source_id: primary.id.clone(),
+                        max_width: Some(1920),
+                        max_height: Some(1080),
+                        max_fps: Some(30),
+                        content_hint: Some("detail".to_string()),
+                        bitrate_kbps: Some(6000),
+                        audio_choice: Some(NativeAudioChoice::All),
+                    })
+                    .expect("change_source");
+                assert!(switched_source.has_audio);
+            }
+
+            let stats = broadcaster.get_stats().await;
+            assert!(stats.is_active);
+            assert_eq!(stats.viewer_count, 1);
+
+            assert_eq!(broadcaster.remove_viewer(&format!("viewer-{i}")), 0);
+            broadcaster.stop_broadcast();
+            assert!(!broadcaster.is_active());
+        }
+    }
+}

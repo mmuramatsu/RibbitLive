@@ -4,7 +4,7 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
@@ -103,18 +103,36 @@ impl PcmChunker {
 }
 
 #[cfg(windows)]
-use windows::{list_audio_apps_impl, resolve_capture_target_impl, start_capture, CaptureHandle};
+pub(crate) use windows::{start_capture, CaptureHandle};
+#[cfg(windows)]
+use windows::{list_audio_apps_impl, resolve_capture_target_impl};
 
-#[cfg(not(windows))]
-struct CaptureHandle;
-
-#[cfg(not(windows))]
-impl CaptureHandle {
-    fn stop(self) {}
+/// Converts interleaved little-endian 32-bit float PCM (`-1.0..=1.0`) into
+/// clamped 16-bit signed PCM suitable for `libwebrtc::audio_frame::AudioFrame`.
+pub(crate) fn f32_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
+    let mut samples = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let clamped = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        samples.push((clamped * 32767.0).round() as i16);
+    }
+    samples
 }
 
 #[cfg(not(windows))]
-fn start_capture<F>(
+pub(crate) struct CaptureHandle;
+
+#[cfg(not(windows))]
+impl CaptureHandle {
+    pub(crate) fn stop(self) {}
+}
+
+#[cfg(not(windows))]
+pub(crate) fn start_capture<F>(
     _target: LoopbackTarget,
     _on_chunk: F,
 ) -> Result<(CaptureHandle, AudioFormat), String>
@@ -247,5 +265,16 @@ mod tests {
         });
         assert!(!ok);
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn converts_f32_pcm_bytes_to_clamped_i16() {
+        let input_floats: [f32; 6] = [0.0, 1.0, -1.0, 1.75, -2.5, f32::NAN];
+        let mut bytes = Vec::new();
+        for f in input_floats {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let converted = f32_bytes_to_i16(&bytes);
+        assert_eq!(converted, vec![0, 32767, -32767, 32767, -32767, 0]);
     }
 }

@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-msvc]
+# LiveKit's prebuilt Windows webrtc.lib is compiled with static CRT (/MT).
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Keep the extracted libwebrtc SDK at a short repo-root path (.lk-webrtc/, gitignored)
+# so MSVC never hits Windows' 260-char MAX_PATH limit on deep abseil headers.
+# webrtc-sys automatically downloads & extracts into this folder on first build if missing.
+LK_CUSTOM_WEBRTC = { value = "../../.lk-webrtc", relative = true }

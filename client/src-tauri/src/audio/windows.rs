@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem::{size_of, ManuallyDrop};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Once};
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{
@@ -29,8 +29,8 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
-    IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    IAgileObject, IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -88,6 +88,10 @@ struct ComGuard(bool);
 
 impl ComGuard {
     fn init_mta() -> Result<Self, String> {
+        static PIN_MTA: Once = Once::new();
+        PIN_MTA.call_once(|| unsafe {
+            let _ = CoIncrementMTAUsage();
+        });
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_ok() {
             Ok(Self(true))
@@ -191,9 +195,9 @@ fn build_stereo_f32_format() -> WAVEFORMATEX {
 // Running App & Active Audio Session Enumeration (for Per-App Loopback)
 // -----------------------------------------------------------------------------
 
-struct ProcessEntry {
-    parent_pid: u32,
-    exe_stem: String,
+pub(crate) struct ProcessEntry {
+    pub(crate) parent_pid: u32,
+    pub(crate) exe_stem: String,
 }
 
 fn strip_exe_suffix(filename: &str) -> String {
@@ -204,7 +208,7 @@ fn strip_exe_suffix(filename: &str) -> String {
         .to_string()
 }
 
-fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
+pub(crate) fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
     let mut map = HashMap::new();
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return map;
@@ -244,7 +248,10 @@ fn snapshot_processes() -> HashMap<u32, ProcessEntry> {
     map
 }
 
-fn collect_descendant_pids(root_pid: u32, procs: &HashMap<u32, ProcessEntry>) -> HashSet<u32> {
+pub(crate) fn collect_descendant_pids(
+    root_pid: u32,
+    procs: &HashMap<u32, ProcessEntry>,
+) -> HashSet<u32> {
     let mut tree = HashSet::new();
     tree.insert(root_pid);
 
@@ -269,7 +276,10 @@ fn collect_descendant_pids(root_pid: u32, procs: &HashMap<u32, ProcessEntry>) ->
     tree
 }
 
-fn query_process_stem(pid: u32, procs: &HashMap<u32, ProcessEntry>) -> Option<String> {
+pub(crate) fn query_process_stem(
+    pid: u32,
+    procs: &HashMap<u32, ProcessEntry>,
+) -> Option<String> {
     if let Some(entry) = procs.get(&pid) {
         if !entry.exe_stem.is_empty() {
             return Some(entry.exe_stem.clone());
@@ -300,7 +310,10 @@ fn query_process_stem(pid: u32, procs: &HashMap<u32, ProcessEntry>) -> Option<St
 /// Walks up the process tree while the parent has the exact same executable name
 /// (e.g. Chromium / Edge / Electron audio/renderer subprocess -> root browser PID),
 /// so `INCLUDE_TARGET_PROCESS_TREE` captures all audio from the entire app.
-fn resolve_same_exe_root_pid(pid: u32, procs: &HashMap<u32, ProcessEntry>) -> u32 {
+pub(crate) fn resolve_same_exe_root_pid(
+    pid: u32,
+    procs: &HashMap<u32, ProcessEntry>,
+) -> u32 {
     let Some(base_name) = query_process_stem(pid, procs) else {
         return pid;
     };
@@ -329,7 +342,7 @@ fn resolve_same_exe_root_pid(pid: u32, procs: &HashMap<u32, ProcessEntry>) -> u3
     best
 }
 
-fn read_window_title(hwnd: HWND) -> String {
+pub(crate) fn read_window_title(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return String::new();
@@ -362,7 +375,10 @@ unsafe extern "system" fn find_uwp_child_pid_proc(hwnd: HWND, lparam: LPARAM) ->
 
 /// For UWP / Microsoft Store windows hosted inside `ApplicationFrameHost.exe`,
 /// resolves the underlying real app's PID from its child CoreWindow.
-fn resolve_window_owner_pid(hwnd: HWND, procs: &HashMap<u32, ProcessEntry>) -> u32 {
+pub(crate) fn resolve_window_owner_pid(
+    hwnd: HWND,
+    procs: &HashMap<u32, ProcessEntry>,
+) -> u32 {
     let mut pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -391,7 +407,7 @@ fn resolve_window_owner_pid(hwnd: HWND, procs: &HashMap<u32, ProcessEntry>) -> u
     pid
 }
 
-fn is_shell_noise(exe_stem: &str, title: &str) -> bool {
+pub(crate) fn is_shell_noise(exe_stem: &str, title: &str) -> bool {
     let noise_exes = [
         "ApplicationFrameHost",
         "TextInputHost",

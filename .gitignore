@@ -11,6 +11,7 @@ out/
 *.tsbuildinfo
 client/src-tauri/target/
 client/src-tauri/gen/schemas/
+.lk-webrtc/
 
 # Environment variables & local secrets
 .env
