@@ -9,6 +9,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             audio::start_system_audio,
             audio::stop_system_audio,
+            audio::list_audio_apps,
+            audio::resolve_capture_target,
         ])
         .on_permission_request(|_webview, kind| match kind {
             PermissionKind::DisplayCapture

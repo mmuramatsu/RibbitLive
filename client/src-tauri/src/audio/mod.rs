@@ -20,6 +20,38 @@ pub struct AudioFormat {
     pub sample_rate: u32,
     pub channels: u16,
     pub mode: &'static str,
+    pub target_pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioAppInfo {
+    pub pid: u32,
+    pub name: String,
+    pub title: String,
+    pub is_playing: bool,
+    pub has_audio_session: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopbackTarget {
+    /// Capture all system audio EXCEPT SSP (`own_pid`) and its child process tree.
+    AllExceptSelf(u32),
+    /// Capture ONLY the target app (`target_pid`) and its child process tree (excludes Discord/other apps).
+    IncludeProcessTree(u32),
+}
+
+/// Parses a Win32 HWND from a Chromium/WebView2 `getDisplayMedia()` video track label,
+/// such as `"window:197842:0"`.
+pub(crate) fn parse_window_hwnd_from_label(label: &str) -> Option<isize> {
+    let rest = label.trim().strip_prefix("window:")?;
+    let raw = rest.split(':').next()?;
+    let hwnd = raw.parse::<isize>().ok()?;
+    if hwnd > 0 {
+        Some(hwnd)
+    } else {
+        None
+    }
 }
 
 /// Accumulates arbitrarily sized WASAPI capture packets into fixed-size 20 ms PCM chunks.
@@ -71,7 +103,7 @@ impl PcmChunker {
 }
 
 #[cfg(windows)]
-use windows::{start_capture, CaptureHandle};
+use windows::{list_audio_apps_impl, resolve_capture_target_impl, start_capture, CaptureHandle};
 
 #[cfg(not(windows))]
 struct CaptureHandle;
@@ -82,11 +114,24 @@ impl CaptureHandle {
 }
 
 #[cfg(not(windows))]
-fn start_capture<F>(_exclude_pid: u32, _on_chunk: F) -> Result<(CaptureHandle, AudioFormat), String>
+fn start_capture<F>(
+    _target: LoopbackTarget,
+    _on_chunk: F,
+) -> Result<(CaptureHandle, AudioFormat), String>
 where
     F: FnMut(Vec<u8>) -> bool + Send + 'static,
 {
     Err("Native system audio capture is currently implemented for Windows only.".to_string())
+}
+
+#[cfg(not(windows))]
+fn list_audio_apps_impl(_own_pid: u32) -> Result<Vec<AudioAppInfo>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(windows))]
+fn resolve_capture_target_impl(_own_pid: u32, _track_label: &str) -> Option<AudioAppInfo> {
+    None
 }
 
 #[derive(Default)]
@@ -111,6 +156,7 @@ impl Drop for AudioState {
 #[tauri::command]
 pub fn start_system_audio(
     on_chunk: Channel<InvokeResponseBody>,
+    target_pid: Option<u32>,
     state: tauri::State<'_, AudioState>,
 ) -> Result<AudioFormat, String> {
     let mut slot = state
@@ -123,7 +169,12 @@ pub fn start_system_audio(
     }
 
     let own_pid = std::process::id();
-    let (handle, format) = start_capture(own_pid, move |chunk| {
+    let target = match target_pid {
+        Some(pid) if pid != 0 => LoopbackTarget::IncludeProcessTree(pid),
+        _ => LoopbackTarget::AllExceptSelf(own_pid),
+    };
+
+    let (handle, format) = start_capture(target, move |chunk| {
         on_chunk.send(InvokeResponseBody::Raw(chunk)).is_ok()
     })?;
 
@@ -136,9 +187,28 @@ pub fn stop_system_audio(state: tauri::State<'_, AudioState>) {
     state.stop_active();
 }
 
+#[tauri::command]
+pub fn list_audio_apps() -> Result<Vec<AudioAppInfo>, String> {
+    list_audio_apps_impl(std::process::id())
+}
+
+#[tauri::command]
+pub fn resolve_capture_target(track_label: String) -> Option<AudioAppInfo> {
+    resolve_capture_target_impl(std::process::id(), &track_label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_chromium_window_track_labels() {
+        assert_eq!(parse_window_hwnd_from_label("window:197842:0"), Some(197842));
+        assert_eq!(parse_window_hwnd_from_label("window:42"), Some(42));
+        assert_eq!(parse_window_hwnd_from_label("screen:0:0"), None);
+        assert_eq!(parse_window_hwnd_from_label("window:0:0"), None);
+        assert_eq!(parse_window_hwnd_from_label("VLC media player"), None);
+    }
 
     #[test]
     fn chunker_splits_arbitrary_packets_into_exact_chunks() {
