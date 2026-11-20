@@ -1,12 +1,17 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   CAPTURE_PRESETS,
   ROOM_LIMITS,
   type CapturePreset,
   type RoomParticipant,
 } from '@ssp/shared';
-import type { ConnectionState } from '../services/signalingClient';
-import { isNativeAudioAvailable } from '../services/nativeAudio';
+import {
+  isNativeAudioAvailable,
+  listAudioApps,
+  type AudioAppInfo,
+  type DesktopAudioChoice,
+} from '../services/nativeAudio';
+import { resolvePublicWebOrigin, type ConnectionState } from '../services/signalingClient';
 import type { CaptureSurface } from '../services/webrtcManager';
 
 interface RoomSidebarProps {
@@ -16,10 +21,12 @@ interface RoomSidebarProps {
   participants: RoomParticipant[];
   isSharing: boolean;
   hasLocalAudio: boolean;
+  localAudioLabel: string | null;
   captureSurface: CaptureSurface | null;
   activeViewerCount: number;
   watchingBroadcasterId: string | null;
-  onStartSharing: (presetId: CapturePreset['id'], includeSystemAudio?: boolean) => Promise<void>;
+  onStartSharing: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
+  onSwitchDesktopAudioSource: (audioChoice: DesktopAudioChoice) => Promise<boolean>;
   onStopSharing: () => void;
   onWatchBroadcaster: (broadcasterId: string) => void;
   onStopWatching: () => void;
@@ -28,7 +35,7 @@ interface RoomSidebarProps {
 
 function getNoAudioHint(surface: CaptureSurface | null, isDesktop: boolean): string {
   if (isDesktop) {
-    return 'System audio sharing is off (or unavailable). Enable "Share system audio" and click Change Source to capture desktop/app sound.';
+    return 'Audio sharing is off (or unavailable). Pick an app or "Auto" under Audio Source (if you started sharing with Off, click Change Source to enable audio).';
   }
   const isFirefox =
     typeof navigator !== 'undefined' &&
@@ -50,6 +57,16 @@ function getNoAudioHint(surface: CaptureSurface | null, isDesktop: boolean): str
   return 'No audio track was captured by the browser. Click Change Source and toggle "Also share tab/system audio" ON (or use Entire Screen / Browser Tab).';
 }
 
+function formatAppOptionLabel(app: AudioAppInfo): string {
+  const prefix = app.isPlaying ? '🔊 ' : app.hasAudioSession ? '• ' : '';
+  const cleanTitle = app.title.trim();
+  if (!cleanTitle || cleanTitle.toLowerCase() === app.name.toLowerCase()) {
+    return `${prefix}${app.name}`;
+  }
+  const shortTitle = cleanTitle.length > 36 ? `${cleanTitle.slice(0, 35)}…` : cleanTitle;
+  return `${prefix}${app.name} — ${shortTitle}`;
+}
+
 export function RoomSidebar({
   roomId,
   selfId,
@@ -57,22 +74,69 @@ export function RoomSidebar({
   participants,
   isSharing,
   hasLocalAudio,
+  localAudioLabel,
   captureSurface,
   activeViewerCount,
   watchingBroadcasterId,
   onStartSharing,
+  onSwitchDesktopAudioSource,
   onStopSharing,
   onWatchBroadcaster,
   onStopWatching,
   onLeaveRoom,
 }: RoomSidebarProps) {
   const [presetId, setPresetId] = useState<CapturePreset['id']>('1080p30');
-  const [includeSystemAudio, setIncludeSystemAudio] = useState(true);
+  const [audioSourceValue, setAudioSourceValue] = useState<string>('auto');
+  const [audioApps, setAudioApps] = useState<AudioAppInfo[]>([]);
+  const [isRefreshingApps, setIsRefreshingApps] = useState(false);
   const [copied, setCopied] = useState(false);
   const isDesktop = isNativeAudioAvailable();
 
+  const refreshApps = useCallback(async () => {
+    if (!isDesktop) return;
+    setIsRefreshingApps(true);
+    try {
+      const apps = await listAudioApps();
+      setAudioApps(apps);
+    } catch {
+      // Ignore transient enumeration errors
+    } finally {
+      setIsRefreshingApps(false);
+    }
+  }, [isDesktop]);
+
+  useEffect(() => {
+    if (isDesktop) {
+      void refreshApps();
+    }
+  }, [isDesktop, refreshApps]);
+
+  const parseAudioChoice = useCallback(
+    (value: string): DesktopAudioChoice => {
+      if (value === 'all') return { kind: 'all' };
+      if (value === 'off') return { kind: 'off' };
+      if (value.startsWith('pid:')) {
+        const pid = Number(value.slice(4));
+        if (Number.isFinite(pid) && pid > 0) {
+          const match = audioApps.find((a) => a.pid === pid);
+          return { kind: 'app', pid, label: match?.name ?? `PID ${pid}` };
+        }
+      }
+      return { kind: 'auto' };
+    },
+    [audioApps],
+  );
+
+  const handleAudioSourceChange = async (nextValue: string) => {
+    setAudioSourceValue(nextValue);
+    if (isSharing && isDesktop) {
+      const choice = parseAudioChoice(nextValue);
+      await onSwitchDesktopAudioSource(choice);
+    }
+  };
+
   const handleCopyInvite = async () => {
-    const inviteUrl = `${window.location.origin}/room/${encodeURIComponent(roomId)}`;
+    const inviteUrl = `${resolvePublicWebOrigin()}/room/${encodeURIComponent(roomId)}`;
     try {
       await navigator.clipboard.writeText(inviteUrl);
       setCopied(true);
@@ -80,6 +144,51 @@ export function RoomSidebar({
     } catch {
       window.prompt('Copy room invite link:', inviteUrl);
     }
+  };
+
+  const renderDesktopAudioPicker = () => {
+    if (!isDesktop) return null;
+    const selectedPid = audioSourceValue.startsWith('pid:') ? Number(audioSourceValue.slice(4)) : null;
+    const hasSelectedApp = selectedPid !== null && audioApps.some((a) => a.pid === selectedPid);
+
+    return (
+      <div className="audio-source-picker">
+        <div className="audio-source-header">
+          <label htmlFor="desktop-audio-source">Audio Source</label>
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            onClick={() => void refreshApps()}
+            disabled={isRefreshingApps}
+            title="Refresh running apps"
+          >
+            {isRefreshingApps ? '...' : 'Refresh'}
+          </button>
+        </div>
+        <select
+          id="desktop-audio-source"
+          value={audioSourceValue}
+          onFocus={() => void refreshApps()}
+          onChange={(e) => void handleAudioSourceChange(e.target.value)}
+        >
+          <option value="auto">Auto (shared window only, else all)</option>
+          <option value="all">All system audio (except SSP)</option>
+          <option value="off">Off (video only)</option>
+          {selectedPid !== null && !hasSelectedApp && (
+            <option value={audioSourceValue}>App (PID {selectedPid})</option>
+          )}
+          {audioApps.length > 0 && (
+            <optgroup label="Specific App Only (excludes Discord / other)">
+              {audioApps.map((app) => (
+                <option key={app.pid} value={`pid:${app.pid}`}>
+                  {formatAppOptionLabel(app)}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+      </div>
+    );
   };
 
   return (
@@ -120,7 +229,7 @@ export function RoomSidebar({
               type="button"
               className="btn btn-primary btn-full"
               disabled={connectionState !== 'open'}
-              onClick={() => void onStartSharing(presetId, includeSystemAudio)}
+              onClick={() => void onStartSharing(presetId, parseAudioChoice(audioSourceValue))}
             >
               Share Screen
             </button>
@@ -139,16 +248,7 @@ export function RoomSidebar({
               </select>
             </label>
 
-            {isDesktop && (
-              <label className="audio-toggle">
-                <input
-                  type="checkbox"
-                  checked={includeSystemAudio}
-                  onChange={(e) => setIncludeSystemAudio(e.target.checked)}
-                />
-                <span>Share system audio (native, no echo)</span>
-              </label>
-            )}
+            {renderDesktopAudioPicker()}
           </>
         ) : (
           <div className="sharing-active-box">
@@ -165,25 +265,22 @@ export function RoomSidebar({
                 Broadcasting · {activeViewerCount}{' '}
                 {activeViewerCount === 1 ? 'viewer' : 'viewers'}
               </span>
-              {hasLocalAudio && <span className="audio-pill">Audio ON</span>}
+              {hasLocalAudio && (
+                <span className="audio-pill" title={localAudioLabel ?? 'Audio active'}>
+                  {localAudioLabel ? `Audio: ${localAudioLabel}` : 'Audio ON'}
+                </span>
+              )}
             </div>
+
+            {renderDesktopAudioPicker()}
+
             {!hasLocalAudio && (
               <div className="mesh-warning">
                 <p style={{ margin: '0 0 0.5rem' }}>{getNoAudioHint(captureSurface, isDesktop)}</p>
-                {isDesktop && (
-                  <label className="audio-toggle" style={{ marginBottom: '0.5rem' }}>
-                    <input
-                      type="checkbox"
-                      checked={includeSystemAudio}
-                      onChange={(e) => setIncludeSystemAudio(e.target.checked)}
-                    />
-                    <span>Share system audio</span>
-                  </label>
-                )}
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
-                  onClick={() => void onStartSharing(presetId, includeSystemAudio)}
+                  onClick={() => void onStartSharing(presetId, parseAudioChoice(audioSourceValue))}
                 >
                   Change Source
                 </button>

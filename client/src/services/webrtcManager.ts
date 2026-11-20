@@ -10,8 +10,11 @@ import {
 import {
   isNativeAudioAvailable,
   prepareNativeAudioContext,
+  resolveCaptureTarget,
   startNativeSystemAudio,
+  type DesktopAudioChoice,
   type NativeAudioCapture,
+  type NativeAudioMode,
 } from './nativeAudio';
 
 export interface StreamStats {
@@ -35,6 +38,7 @@ export interface WebRTCManagerCallbacks {
     activeViewerCount: number,
     hasAudio: boolean,
     captureSurface: CaptureSurface | null,
+    localAudioLabel: string | null,
   ) => void;
   onRemoteStreamChange: (
     broadcasterId: string | null,
@@ -132,6 +136,8 @@ export class WebRTCManager {
   // Broadcaster state
   private localStream: MediaStream | null = null;
   private nativeAudio: NativeAudioCapture | null = null;
+  private localAudioLabel: string | null = null;
+  private lastVideoTrackLabel = '';
   private captureSurface: CaptureSurface | null = null;
   private readonly outboundSlots = new Map<string, PeerConnectionSlot>();
 
@@ -161,8 +167,41 @@ export class WebRTCManager {
 
   hasLocalAudio(): boolean {
     return Boolean(
-      this.localStream?.getAudioTracks().some((track) => track.readyState === 'live'),
+      this.localStream
+        ?.getAudioTracks()
+        .some((track) => track.readyState === 'live' && track.enabled),
     );
+  }
+
+  private formatNativeAudioLabel(
+    mode: NativeAudioMode,
+    targetLabel: string | null,
+    targetPid: number | null,
+  ): string {
+    if (mode === 'app-loopback') {
+      return `${targetLabel ?? `PID ${targetPid ?? ''}`} (app only)`;
+    }
+    if (mode === 'process-loopback') {
+      return 'System (no echo)';
+    }
+    return 'System audio';
+  }
+
+  private async resolveDesktopAudioTarget(
+    choice: DesktopAudioChoice,
+    videoTrackLabel: string,
+  ): Promise<{ targetPid: number | null; targetLabel: string | null }> {
+    if (choice.kind === 'app') {
+      return { targetPid: choice.pid, targetLabel: choice.label };
+    }
+    if (choice.kind === 'auto') {
+      const matched = await resolveCaptureTarget(videoTrackLabel);
+      if (matched) {
+        return { targetPid: matched.pid, targetLabel: matched.name };
+      }
+      return { targetPid: null, targetLabel: null };
+    }
+    return { targetPid: null, targetLabel: null };
   }
 
   getWatchingBroadcasterId(): string | null {
@@ -175,7 +214,7 @@ export class WebRTCManager {
 
   async startSharing(
     presetId: CapturePreset['id'] = '1080p30',
-    includeSystemAudio = true,
+    audioChoice: DesktopAudioChoice = { kind: 'auto' },
   ): Promise<boolean> {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
       this.callbacks.onError(
@@ -196,10 +235,10 @@ export class WebRTCManager {
     };
 
     const useNativeAudio = isNativeAudioAvailable();
+    const wantsNativeAudio = useNativeAudio && audioChoice.kind !== 'off';
     // Create and unlock AudioContext inside the user-gesture handler BEFORE awaiting
     // getDisplayMedia() so WebView2 never leaves it suspended after the picker closes.
-    const preparedAudioCtx =
-      useNativeAudio && includeSystemAudio ? prepareNativeAudioContext() : null;
+    const preparedAudioCtx = wantsNativeAudio ? prepareNativeAudioContext() : null;
 
     const cleanupPreparedAudio = () => {
       if (preparedAudioCtx) {
@@ -315,18 +354,31 @@ export class WebRTCManager {
         ? rawSurface
         : 'unknown';
 
-    // Desktop (Tauri): attach native WASAPI system audio track (process loopback
-    // excluding SSP's own process tree, or endpoint loopback + AUTOCONVERTPCM fallback).
-    if (useNativeAudio && includeSystemAudio) {
+    this.lastVideoTrackLabel = videoTrack.label ?? '';
+
+    // Desktop (Tauri): attach native WASAPI audio track — either a single app's
+    // process tree (excludes Discord/other apps) or all system audio except SSP.
+    if (wantsNativeAudio) {
       try {
-        const nativeCapture = await startNativeSystemAudio(preparedAudioCtx);
+        const { targetPid, targetLabel } = await this.resolveDesktopAudioTarget(
+          audioChoice,
+          this.lastVideoTrackLabel,
+        );
+        const nativeCapture = await startNativeSystemAudio(targetPid, preparedAudioCtx);
         this.nativeAudio = nativeCapture;
+        this.localAudioLabel = this.formatNativeAudioLabel(
+          nativeCapture.mode,
+          targetLabel,
+          nativeCapture.targetPid,
+        );
         stream.addTrack(nativeCapture.track);
-        console.info(`[SSP] Native system audio started (${nativeCapture.mode})`);
+        console.info(
+          `[SSP] Native audio started (${nativeCapture.mode}, targetPid=${nativeCapture.targetPid ?? 'all'})`,
+        );
       } catch (err) {
-        console.warn('[SSP] Native system audio capture failed, sharing video-only:', err);
+        console.warn('[SSP] Native audio capture failed, sharing video-only:', err);
         const detail = err instanceof Error ? err.message : String(err);
-        audioWarning = `Sharing video without audio: native system audio capture failed (${detail}).`;
+        audioWarning = `Sharing video without audio: native audio capture failed (${detail}).`;
       }
     } else {
       cleanupPreparedAudio();
@@ -395,6 +447,8 @@ export class WebRTCManager {
       this.nativeAudio.stop();
       this.nativeAudio = null;
     }
+    this.localAudioLabel = null;
+    this.lastVideoTrackLabel = '';
 
     if (this.localStream) {
       for (const track of this.localStream.getTracks()) {
@@ -415,6 +469,46 @@ export class WebRTCManager {
     }
 
     this.notifySharingState();
+  }
+
+  /**
+   * Live-switches the desktop native WASAPI audio source mid-share (e.g. from
+   * "All system audio" to "VLC only" or "Off") without interrupting video or
+   * renegotiating WebRTC peer connections.
+   *
+   * Returns `true` if switched live, or `false` if the stream was originally
+   * started without an audio track (in which case Change Source is needed).
+   */
+  async switchDesktopAudioSource(choice: DesktopAudioChoice): Promise<boolean> {
+    if (!isNativeAudioAvailable() || !this.localStream || !this.nativeAudio) {
+      return false;
+    }
+
+    if (choice.kind === 'off') {
+      this.nativeAudio.pauseCapture();
+      this.localAudioLabel = null;
+      this.notifySharingState();
+      return true;
+    }
+
+    try {
+      const { targetPid, targetLabel } = await this.resolveDesktopAudioTarget(
+        choice,
+        this.lastVideoTrackLabel,
+      );
+      const format = await this.nativeAudio.switchTarget(targetPid);
+      this.localAudioLabel = this.formatNativeAudioLabel(
+        format.mode,
+        targetLabel,
+        format.targetPid,
+      );
+      this.notifySharingState();
+      return true;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.callbacks.onError(`Could not switch audio source: ${detail}`);
+      return false;
+    }
   }
 
   async handleWatchRequest(viewerId: string): Promise<void> {
@@ -530,6 +624,7 @@ export class WebRTCManager {
       this.outboundSlots.size,
       this.hasLocalAudio(),
       this.captureSurface,
+      this.localAudioLabel,
     );
   }
 

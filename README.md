@@ -54,7 +54,10 @@ npm run build
 
 Chromium's browser `getDisplayMedia()` fails with `NotReadableError: Could not start audio source` on Windows when the default playback device is configured for multi-channel surround (5.1/7.1, such as 8-channel gaming headsets).
 
-The Tauri v2 desktop app (`client/src-tauri`) solves this by capturing system audio natively via **Windows WASAPI Process Loopback** (`EXCLUDE_TARGET_PROCESS_TREE`, excluding SSP and its WebView2 child processes so viewers' audio never echoes back), with an automatic fallback to endpoint loopback + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` downmixing to 48 kHz stereo float.
+The Tauri v2 desktop app (`client/src-tauri`) solves this by capturing audio natively via **Windows WASAPI Process Loopback**:
+
+- **Per-app audio (`INCLUDE_TARGET_PROCESS_TREE`):** Automatically detects the shared window's app (or lets you pick any running app like VLC, Chrome, or a game in the sidebar, including switching apps live mid-share) so Discord voice calls and other background apps are completely excluded.
+- **All system audio (`EXCLUDE_TARGET_PROCESS_TREE`):** Captures all PC sound except SSP and its WebView2 child processes (no self-echo), with an automatic fallback to endpoint loopback + `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` downmixing to 48 kHz stereo float on older Windows 10 builds.
 
 #### Desktop Prerequisites (Windows)
 

@@ -510,23 +510,34 @@ body,
   color: #86efac;
   font-size: 0.7rem;
   font-weight: 700;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.audio-toggle {
+.audio-source-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.audio-source-header {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
-  font-size: 0.8rem;
+  justify-content: space-between;
+  font-size: 0.78rem;
   color: var(--text-secondary);
-  cursor: pointer;
-  user-select: none;
 }
 
-.audio-toggle input[type='checkbox'] {
-  accent-color: var(--accent, #3b82f6);
-  width: 0.95rem;
-  height: 0.95rem;
-  cursor: pointer;
+.audio-source-picker select {
+  width: 100%;
+  padding: 0.45rem 0.55rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 0.8rem;
 }
 
 .no-audio-badge {

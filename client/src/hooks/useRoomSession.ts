@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CapturePreset, RoomParticipant, ServerToClientMessage } from '@ssp/shared';
+import type { DesktopAudioChoice } from '../services/nativeAudio';
 import { SignalingClient, type ConnectionState } from '../services/signalingClient';
 import { WebRTCManager, type CaptureSurface, type StreamStats } from '../services/webrtcManager';
 
@@ -10,6 +11,7 @@ export interface RoomSessionState {
   participants: RoomParticipant[];
   isSharing: boolean;
   hasLocalAudio: boolean;
+  localAudioLabel: string | null;
   captureSurface: CaptureSurface | null;
   activeViewerCount: number;
   watchingBroadcasterId: string | null;
@@ -20,7 +22,8 @@ export interface RoomSessionState {
 }
 
 export interface RoomSessionActions {
-  startSharing: (presetId: CapturePreset['id'], includeSystemAudio?: boolean) => Promise<void>;
+  startSharing: (presetId: CapturePreset['id'], audioChoice?: DesktopAudioChoice) => Promise<void>;
+  switchDesktopAudioSource: (audioChoice: DesktopAudioChoice) => Promise<boolean>;
   stopSharing: () => void;
   watchBroadcaster: (broadcasterId: string) => void;
   stopWatching: () => void;
@@ -36,6 +39,7 @@ export function useRoomSession(
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
   const [isSharing, setIsSharing] = useState(false);
   const [hasLocalAudio, setHasLocalAudio] = useState(false);
+  const [localAudioLabel, setLocalAudioLabel] = useState<string | null>(null);
   const [captureSurface, setCaptureSurface] = useState<CaptureSurface | null>(null);
   const [activeViewerCount, setActiveViewerCount] = useState(0);
   const [watchingBroadcasterId, setWatchingBroadcasterId] = useState<string | null>(null);
@@ -137,6 +141,7 @@ export function useRoomSession(
         webrtcRef.current?.destroy();
         setIsSharing(false);
         setHasLocalAudio(false);
+        setLocalAudioLabel(null);
         setCaptureSurface(null);
         setActiveViewerCount(0);
         setWatchingBroadcasterId(null);
@@ -150,9 +155,10 @@ export function useRoomSession(
       sendSignal: (msg) => {
         signaling.send(msg);
       },
-      onSharingChange: (sharing, viewerCount, hasAudio, surface) => {
+      onSharingChange: (sharing, viewerCount, hasAudio, surface, audioLabel) => {
         setIsSharing(sharing);
         setHasLocalAudio(hasAudio);
+        setLocalAudioLabel(audioLabel);
         setCaptureSurface(surface);
         setActiveViewerCount(viewerCount);
       },
@@ -189,9 +195,17 @@ export function useRoomSession(
   }, [roomId, userName]);
 
   const startSharing = useCallback(
-    async (presetId: CapturePreset['id'], includeSystemAudio = true) => {
+    async (presetId: CapturePreset['id'], audioChoice: DesktopAudioChoice = { kind: 'auto' }) => {
       setErrorMessage(null);
-      await webrtcRef.current?.startSharing(presetId, includeSystemAudio);
+      await webrtcRef.current?.startSharing(presetId, audioChoice);
+    },
+    [],
+  );
+
+  const switchDesktopAudioSource = useCallback(
+    async (audioChoice: DesktopAudioChoice): Promise<boolean> => {
+      setErrorMessage(null);
+      return (await webrtcRef.current?.switchDesktopAudioSource(audioChoice)) ?? false;
     },
     [],
   );
@@ -220,6 +234,7 @@ export function useRoomSession(
     participants,
     isSharing,
     hasLocalAudio,
+    localAudioLabel,
     captureSurface,
     activeViewerCount,
     watchingBroadcasterId,
@@ -228,6 +243,7 @@ export function useRoomSession(
     streamStats,
     errorMessage,
     startSharing,
+    switchDesktopAudioSource,
     stopSharing,
     watchBroadcaster,
     stopWatching,

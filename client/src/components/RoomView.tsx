@@ -48,10 +48,12 @@ export function RoomView({ roomId, userName, onLeaveRoom }: RoomViewProps) {
         participants={session.participants}
         isSharing={session.isSharing}
         hasLocalAudio={session.hasLocalAudio}
+        localAudioLabel={session.localAudioLabel}
         captureSurface={session.captureSurface}
         activeViewerCount={session.activeViewerCount}
         watchingBroadcasterId={session.watchingBroadcasterId}
         onStartSharing={session.startSharing}
+        onSwitchDesktopAudioSource={session.switchDesktopAudioSource}
         onStopSharing={session.stopSharing}
         onWatchBroadcaster={session.watchBroadcaster}
         onStopWatching={session.stopWatching}

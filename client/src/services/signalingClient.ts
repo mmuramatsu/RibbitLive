@@ -62,6 +62,25 @@ export function resolveSignalingUrl(): string {
   return `${protocol}//${window.location.host}/ws`;
 }
 
+/**
+ * Resolves the public HTTP(S) origin to embed in "Copy Invite Link".
+ * In a packaged Tauri app (`http://tauri.localhost`), derives the web origin
+ * from the configured Signaling Server URL (e.g. `wss://foo.trycloudflare.com/ws`
+ * -> `https://foo.trycloudflare.com`).
+ */
+export function resolvePublicWebOrigin(): string {
+  if (!isPackagedDesktopApp()) {
+    return window.location.origin;
+  }
+  try {
+    const wsUrl = new URL(resolveSignalingUrl());
+    const httpProto = wsUrl.protocol === 'wss:' ? 'https:' : 'http:';
+    return `${httpProto}//${wsUrl.host}`;
+  } catch {
+    return window.location.origin;
+  }
+}
+
 export class SignalingClient {
   private ws: WebSocket | null = null;
   private state: ConnectionState = 'idle';
