@@ -168,7 +168,7 @@ export function SourcePicker({
   const autoAudioPreview =
     audioValue === 'auto' && selectedSource
       ? selectedSource.kind === 'window'
-        ? `Auto audio: isolates ${selectedSource.appName} only (excludes Discord & other apps)`
+        ? `Auto audio: isolates ${selectedSource.appName} only`
         : 'Auto audio: captures all system audio except SSP'
       : null;
 
@@ -190,9 +190,6 @@ export function SourcePicker({
             <h2 id="source-picker-title">
               {mode === 'change' ? 'Switch Screen or Window' : 'Share Your Screen'}
             </h2>
-            <p className="picker-subtitle">
-              Native borderless capture — no browser popup, direct WASAPI per-app audio.
-            </p>
           </div>
           <div className="picker-header-actions">
             <button
