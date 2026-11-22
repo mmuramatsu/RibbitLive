@@ -2,6 +2,12 @@ export interface RoomParticipant {
   id: string;
   name: string;
   isSharing: boolean;
+  isOwner?: boolean;
+}
+
+export interface BannedParticipant {
+  banId: string;
+  name: string;
 }
 
 export type PeerRole = 'broadcaster' | 'viewer';
@@ -30,12 +36,15 @@ export interface IceCandidatePayload {
 export interface JoinRoomPayload {
   roomId: string;
   userName: string;
+  clientToken?: string;
 }
 
 export interface RoomStatePayload {
   roomId: string;
   selfId?: string;
+  ownerId?: string | null;
   users: RoomParticipant[];
+  bannedUsers?: BannedParticipant[];
 }
 
 export interface ShareStatusPayload {
@@ -71,10 +80,28 @@ export interface IceCandidateMessagePayload {
   candidate: IceCandidatePayload;
   /**
    * Optional role of the sender ('broadcaster' or 'viewer') so peers who are
-   * simultaneously broadcasting to and viewing each other can disambiguate
+   * simultaneously broadcasting to and viewing each other can disambuate
    * which RTCPeerConnection should receive the candidate.
    */
   senderRole?: PeerRole;
+}
+
+export interface KickUserPayload {
+  targetUserId: string;
+}
+
+export interface BanUserPayload {
+  targetUserId: string;
+}
+
+export interface UnbanUserPayload {
+  banId: string;
+}
+
+export interface RoomModeratedPayload {
+  roomId: string;
+  action: 'kicked' | 'banned';
+  message: string;
 }
 
 export interface ErrorPayload {
@@ -97,6 +124,10 @@ export type StopWatchingMessage = SignalingEnvelope<'stop-watching', StopWatchin
 export type WebRtcOfferMessage = SignalingEnvelope<'webrtc-offer', WebRtcOfferPayload>;
 export type WebRtcAnswerMessage = SignalingEnvelope<'webrtc-answer', WebRtcAnswerPayload>;
 export type IceCandidateMessage = SignalingEnvelope<'ice-candidate', IceCandidateMessagePayload>;
+export type KickUserMessage = SignalingEnvelope<'kick-user', KickUserPayload>;
+export type BanUserMessage = SignalingEnvelope<'ban-user', BanUserPayload>;
+export type UnbanUserMessage = SignalingEnvelope<'unban-user', UnbanUserPayload>;
+export type RoomModeratedMessage = SignalingEnvelope<'room-moderated', RoomModeratedPayload>;
 export type ErrorMessage = SignalingEnvelope<'error', ErrorPayload>;
 
 export type ClientToServerMessage =
@@ -106,7 +137,10 @@ export type ClientToServerMessage =
   | StopWatchingMessage
   | WebRtcOfferMessage
   | WebRtcAnswerMessage
-  | IceCandidateMessage;
+  | IceCandidateMessage
+  | KickUserMessage
+  | BanUserMessage
+  | UnbanUserMessage;
 
 export type ServerToClientMessage =
   | RoomStateMessage
@@ -116,6 +150,7 @@ export type ServerToClientMessage =
   | WebRtcOfferMessage
   | WebRtcAnswerMessage
   | IceCandidateMessage
+  | RoomModeratedMessage
   | ErrorMessage;
 
 export type SignalingMessage = ClientToServerMessage | ServerToClientMessage;
@@ -129,6 +164,10 @@ export const SIGNALING_EVENT_TYPES = [
   'webrtc-offer',
   'webrtc-answer',
   'ice-candidate',
+  'kick-user',
+  'ban-user',
+  'unban-user',
+  'room-moderated',
   'error',
 ] as const;
 
@@ -165,17 +204,22 @@ export function parseClientMessage(raw: string): ClientToServerMessage | null {
   const { type, payload } = parsed;
 
   switch (type) {
-    case 'join-room':
+    case 'join-room': {
       if (!isNonEmptyString(payload.roomId) || !isNonEmptyString(payload.userName)) {
         return null;
       }
+      const clientToken = isNonEmptyString(payload.clientToken)
+        ? payload.clientToken.trim().slice(0, 128)
+        : undefined;
       return {
         type: 'join-room',
         payload: {
           roomId: payload.roomId.trim(),
           userName: payload.userName.trim(),
+          ...(clientToken ? { clientToken } : {}),
         },
       };
+    }
 
     case 'share-status':
       if (typeof payload.isSharing !== 'boolean') {
@@ -274,6 +318,39 @@ export function parseClientMessage(raw: string): ClientToServerMessage | null {
       };
     }
 
+    case 'kick-user':
+      if (!isNonEmptyString(payload.targetUserId)) {
+        return null;
+      }
+      return {
+        type: 'kick-user',
+        payload: {
+          targetUserId: payload.targetUserId.trim(),
+        },
+      };
+
+    case 'ban-user':
+      if (!isNonEmptyString(payload.targetUserId)) {
+        return null;
+      }
+      return {
+        type: 'ban-user',
+        payload: {
+          targetUserId: payload.targetUserId.trim(),
+        },
+      };
+
+    case 'unban-user':
+      if (!isNonEmptyString(payload.banId)) {
+        return null;
+      }
+      return {
+        type: 'unban-user',
+        payload: {
+          banId: payload.banId.trim(),
+        },
+      };
+
     default:
       return null;
   }
@@ -301,6 +378,17 @@ export function parseServerMessage(raw: string): ServerToClientMessage | null {
       return null;
     }
     return parsed as unknown as RoomStateMessage;
+  }
+
+  if (type === 'room-moderated') {
+    if (
+      typeof payload.roomId !== 'string' ||
+      (payload.action !== 'kicked' && payload.action !== 'banned') ||
+      typeof payload.message !== 'string'
+    ) {
+      return null;
+    }
+    return parsed as unknown as RoomModeratedMessage;
   }
 
   if (type === 'error') {

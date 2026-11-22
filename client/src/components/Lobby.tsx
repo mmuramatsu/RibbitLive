@@ -8,6 +8,8 @@ import {
 
 interface LobbyProps {
   initialRoomId: string;
+  moderationNotice?: string | null;
+  isJoining?: boolean;
   onJoin: (roomId: string, userName: string) => void;
 }
 
@@ -18,7 +20,12 @@ function generateRoomId(): string {
   return `${word}-${suffix}`;
 }
 
-export function Lobby({ initialRoomId, onJoin }: LobbyProps) {
+export function Lobby({
+  initialRoomId,
+  moderationNotice,
+  isJoining = false,
+  onJoin,
+}: LobbyProps) {
   const isPackagedDesktop = isPackagedDesktopApp();
   const [roomId, setRoomId] = useState(initialRoomId);
   const [userName, setUserName] = useState('');
@@ -66,6 +73,12 @@ export function Lobby({ initialRoomId, onJoin }: LobbyProps) {
           Join an ephemeral room to share your screen with system or tab audio over direct WebRTC
           peer-to-peer connections.
         </p>
+
+        {moderationNotice && (
+          <p className="inline-error" role="alert" style={{ marginBottom: '1rem' }}>
+            {moderationNotice}
+          </p>
+        )}
 
         <form className="lobby-form" onSubmit={handleSubmit}>
           <div className="field">
@@ -124,8 +137,12 @@ export function Lobby({ initialRoomId, onJoin }: LobbyProps) {
             </p>
           )}
 
-          <button type="submit" className="btn btn-primary btn-full">
-            {initialRoomId ? `Join Room "${initialRoomId}"` : 'Join or Create Room'}
+          <button type="submit" className="btn btn-primary btn-full" disabled={isJoining}>
+            {isJoining
+              ? 'Joining Room...'
+              : initialRoomId
+                ? `Join Room "${initialRoomId}"`
+                : 'Join or Create Room'}
           </button>
         </form>
 

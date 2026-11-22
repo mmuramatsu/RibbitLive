@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Server as HttpServer } from 'node:http';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Server as HttpsServer } from 'node:https';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -10,11 +10,17 @@ import {
   type ClientToServerMessage,
   type ServerToClientMessage,
 } from '@ssp/shared';
-import { RoomManager } from './roomManager.js';
+import {
+  normalizeIpAddress,
+  RoomManager,
+  type LeaveRoomResult,
+  type RoomSnapshot,
+} from './roomManager.js';
 
 interface TrackedSocket {
   id: string;
   ws: WebSocket;
+  ip: string | null;
   isAlive: boolean;
 }
 
@@ -28,6 +34,22 @@ export interface SignalingServerInstance {
   wss: WebSocketServer;
   roomManager: RoomManager;
   close: () => Promise<void>;
+}
+
+function extractClientIp(req?: IncomingMessage): string | null {
+  if (!req) return null;
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp.trim()) {
+    return normalizeIpAddress(cfIp);
+  }
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const first = xff.split(',')[0];
+    if (first) {
+      return normalizeIpAddress(first);
+    }
+  }
+  return normalizeIpAddress(req.socket?.remoteAddress ?? null);
 }
 
 export function createSignalingServer(
@@ -64,6 +86,61 @@ export function createSignalingServer(
     }
   }
 
+  /**
+   * Broadcasts `room-state` to all members in the room, including `bannedUsers`
+   * ONLY for the room owner so non-owners never see moderation lists.
+   */
+  function broadcastRoomState(
+    snapshot: RoomSnapshot,
+    includeSelfIdFor?: string,
+  ): void {
+    for (const memberId of roomManager.getRoomMemberIds(snapshot.roomId)) {
+      const isOwner = snapshot.ownerId === memberId;
+      sendTo(memberId, {
+        type: 'room-state',
+        payload: {
+          roomId: snapshot.roomId,
+          ...(memberId === includeSelfIdFor ? { selfId: memberId } : {}),
+          ownerId: snapshot.ownerId,
+          users: snapshot.users,
+          ...(isOwner ? { bannedUsers: snapshot.bannedUsers } : {}),
+        },
+      });
+    }
+  }
+
+  function notifyDepartureEffects(departedUserId: string, leaveResult: LeaveRoomResult): void {
+    // Immediately instruct broadcaster to close RTCPeerConnection for the departed viewer (AC-6).
+    if (leaveResult.stoppedWatchingBroadcasterId) {
+      sendTo(leaveResult.stoppedWatchingBroadcasterId, {
+        type: 'stop-watching',
+        payload: {
+          targetBroadcasterId: leaveResult.stoppedWatchingBroadcasterId,
+          viewerId: departedUserId,
+        },
+      });
+    }
+
+    if (!leaveResult.roomPurged) {
+      if (leaveResult.wasSharing) {
+        broadcastToRoom(leaveResult.roomId, {
+          type: 'share-status',
+          payload: {
+            userId: departedUserId,
+            isSharing: false,
+          },
+        });
+      }
+
+      broadcastRoomState({
+        roomId: leaveResult.roomId,
+        ownerId: leaveResult.ownerId,
+        users: leaveResult.remainingUsers,
+        bannedUsers: leaveResult.bannedUsers,
+      });
+    }
+  }
+
   function sendError(clientId: string, code: string, message: string): void {
     sendTo(clientId, {
       type: 'error',
@@ -77,37 +154,7 @@ export function createSignalingServer(
     if (!leaveResult) {
       return;
     }
-
-    // Immediately instruct broadcaster to close RTCPeerConnection for the departed viewer (AC-6).
-    if (leaveResult.stoppedWatchingBroadcasterId) {
-      sendTo(leaveResult.stoppedWatchingBroadcasterId, {
-        type: 'stop-watching',
-        payload: {
-          targetBroadcasterId: leaveResult.stoppedWatchingBroadcasterId,
-          viewerId: clientId,
-        },
-      });
-    }
-
-    if (!leaveResult.roomPurged) {
-      if (leaveResult.wasSharing) {
-        broadcastToRoom(leaveResult.roomId, {
-          type: 'share-status',
-          payload: {
-            userId: clientId,
-            isSharing: false,
-          },
-        });
-      }
-
-      broadcastToRoom(leaveResult.roomId, {
-        type: 'room-state',
-        payload: {
-          roomId: leaveResult.roomId,
-          users: leaveResult.remainingUsers,
-        },
-      });
-    }
+    notifyDepartureEffects(clientId, leaveResult);
   }
 
   function handleMessage(clientId: string, message: ClientToServerMessage): void {
@@ -126,54 +173,30 @@ export function createSignalingServer(
         if (existing) {
           const prevLeave = roomManager.leaveRoom(clientId);
           if (prevLeave) {
-            if (prevLeave.stoppedWatchingBroadcasterId) {
-              sendTo(prevLeave.stoppedWatchingBroadcasterId, {
-                type: 'stop-watching',
-                payload: {
-                  targetBroadcasterId: prevLeave.stoppedWatchingBroadcasterId,
-                  viewerId: clientId,
-                },
-              });
-            }
-            if (!prevLeave.roomPurged) {
-              if (prevLeave.wasSharing) {
-                broadcastToRoom(prevLeave.roomId, {
-                  type: 'share-status',
-                  payload: { userId: clientId, isSharing: false },
-                });
-              }
-              broadcastToRoom(prevLeave.roomId, {
-                type: 'room-state',
-                payload: { roomId: prevLeave.roomId, users: prevLeave.remainingUsers },
-              });
-            }
+            notifyDepartureEffects(clientId, prevLeave);
           }
         }
 
-        const users = roomManager.joinRoom(roomId, clientId, userName);
-
-        // Send room-state with selfId to the joining client.
-        sendTo(clientId, {
-          type: 'room-state',
-          payload: {
-            roomId,
-            selfId: clientId,
-            users,
-          },
+        const tracked = sockets.get(clientId);
+        const joinResult = roomManager.tryJoinRoom(roomId, clientId, userName, {
+          clientToken: message.payload.clientToken,
+          ip: tracked?.ip ?? null,
         });
 
-        // Notify remaining room participants within <1s (FR-1.3).
-        broadcastToRoom(
-          roomId,
-          {
-            type: 'room-state',
+        if (!joinResult.ok) {
+          sendTo(clientId, {
+            type: 'room-moderated',
             payload: {
               roomId,
-              users,
+              action: 'banned',
+              message: `You are banned from joining room "${roomId}".`,
             },
-          },
-          clientId,
-        );
+          });
+          return;
+        }
+
+        // Broadcast updated room-state (with selfId for the joining user, and bannedUsers for the owner).
+        broadcastRoomState(joinResult.snapshot, clientId);
         return;
       }
 
@@ -192,12 +215,11 @@ export function createSignalingServer(
           },
         });
 
-        broadcastToRoom(result.roomId, {
-          type: 'room-state',
-          payload: {
-            roomId: result.roomId,
-            users: result.users,
-          },
+        broadcastRoomState({
+          roomId: result.roomId,
+          ownerId: result.ownerId,
+          users: result.users,
+          bannedUsers: result.bannedUsers,
         });
         return;
       }
@@ -301,14 +323,69 @@ export function createSignalingServer(
         });
         return;
       }
+
+      case 'kick-user': {
+        const { targetUserId } = message.payload;
+        const result = roomManager.kickParticipant(clientId, targetUserId);
+        if (!result.ok) {
+          sendError(clientId, 'KICK_REJECTED', `Could not kick user (${result.reason}).`);
+          return;
+        }
+
+        sendTo(targetUserId, {
+          type: 'room-moderated',
+          payload: {
+            roomId: result.leaveResult.roomId,
+            action: 'kicked',
+            message: `You were kicked from room "${result.leaveResult.roomId}" by the room owner.`,
+          },
+        });
+
+        notifyDepartureEffects(targetUserId, result.leaveResult);
+        return;
+      }
+
+      case 'ban-user': {
+        const { targetUserId } = message.payload;
+        const result = roomManager.banParticipant(clientId, targetUserId);
+        if (!result.ok) {
+          sendError(clientId, 'BAN_REJECTED', `Could not ban user (${result.reason}).`);
+          return;
+        }
+
+        sendTo(targetUserId, {
+          type: 'room-moderated',
+          payload: {
+            roomId: result.leaveResult.roomId,
+            action: 'banned',
+            message: `You have been banned from room "${result.leaveResult.roomId}" by the room owner.`,
+          },
+        });
+
+        notifyDepartureEffects(targetUserId, result.leaveResult);
+        return;
+      }
+
+      case 'unban-user': {
+        const { banId } = message.payload;
+        const result = roomManager.unbanParticipant(clientId, banId);
+        if (!result.ok) {
+          sendError(clientId, 'UNBAN_REJECTED', `Could not unban user (${result.reason}).`);
+          return;
+        }
+
+        broadcastRoomState(result.snapshot);
+        return;
+      }
     }
   }
 
-  wss.on('connection', (ws: WebSocket) => {
+  wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     const clientId = randomUUID();
     const tracked: TrackedSocket = {
       id: clientId,
       ws,
+      ip: extractClientIp(req),
       isAlive: true,
     };
     sockets.set(clientId, tracked);

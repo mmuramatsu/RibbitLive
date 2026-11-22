@@ -6,10 +6,22 @@ interface RoomViewProps {
   roomId: string;
   userName: string;
   onLeaveRoom: () => void;
+  onModerated?: (notice: string) => void;
+  onJoined?: () => void;
 }
 
-export function RoomView({ roomId, userName, onLeaveRoom }: RoomViewProps) {
-  const session = useRoomSession(roomId, userName);
+export function RoomView({
+  roomId,
+  userName,
+  onLeaveRoom,
+  onModerated,
+  onJoined,
+}: RoomViewProps) {
+  const session = useRoomSession(roomId, userName, onModerated, onJoined);
+
+  if (!session.hasJoined) {
+    return null;
+  }
 
   const activeBroadcaster =
     session.participants.find((p) => p.id === session.watchingBroadcasterId) ?? null;
@@ -44,8 +56,10 @@ export function RoomView({ roomId, userName, onLeaveRoom }: RoomViewProps) {
       <RoomSidebar
         roomId={session.roomId}
         selfId={session.selfId}
+        isOwner={session.isOwner}
         connectionState={session.connectionState}
         participants={session.participants}
+        bannedUsers={session.bannedUsers}
         nativeBroadcasterAvailable={session.nativeBroadcasterAvailable}
         isSharing={session.isSharing}
         isNativeBroadcasting={session.isNativeBroadcasting}
@@ -66,6 +80,9 @@ export function RoomView({ roomId, userName, onLeaveRoom }: RoomViewProps) {
         onStopSharing={session.stopSharing}
         onWatchBroadcaster={session.watchBroadcaster}
         onStopWatching={session.stopWatching}
+        onKickUser={session.kickUser}
+        onBanUser={session.banUser}
+        onUnbanUser={session.unbanUser}
         onLeaveRoom={onLeaveRoom}
       />
     </div>

@@ -1,4 +1,4 @@
-import { isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
   parseServerMessage,
   serializeMessage,
@@ -9,6 +9,50 @@ import {
 export type ConnectionState = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
 
 const SIGNALING_URL_STORAGE_KEY = 'ssp:signaling-url';
+const CLIENT_TOKEN_STORAGE_KEY = 'ssp:client-token';
+
+let cachedClientToken: string | null = null;
+
+function generateRandomToken(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `wt-${crypto.randomUUID()}`;
+  }
+  const rand = () => Math.random().toString(36).slice(2, 10);
+  return `wt-${rand()}${rand()}`;
+}
+
+export async function resolveClientToken(): Promise<string> {
+  if (cachedClientToken) {
+    return cachedClientToken;
+  }
+
+  if (isTauri()) {
+    try {
+      const desktopToken = await invoke<string>('get_device_token');
+      if (desktopToken && desktopToken.trim()) {
+        cachedClientToken = desktopToken.trim();
+        return cachedClientToken;
+      }
+    } catch {
+      // Fall back to localStorage token
+    }
+  }
+
+  try {
+    const existing = window.localStorage.getItem(CLIENT_TOKEN_STORAGE_KEY)?.trim();
+    if (existing && existing.length >= 12) {
+      cachedClientToken = existing;
+      return existing;
+    }
+    const created = generateRandomToken();
+    window.localStorage.setItem(CLIENT_TOKEN_STORAGE_KEY, created);
+    cachedClientToken = created;
+    return created;
+  } catch {
+    cachedClientToken = generateRandomToken();
+    return cachedClientToken;
+  }
+}
 
 export interface SignalingClientCallbacks {
   onOpen?: () => void;

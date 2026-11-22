@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CapturePreset, RoomParticipant, ServerToClientMessage } from '@ssp/shared';
+import type {
+  BannedParticipant,
+  CapturePreset,
+  RoomParticipant,
+  ServerToClientMessage,
+} from '@ssp/shared';
 import type { DesktopAudioChoice } from '../services/nativeAudio';
 import {
   isNativeBroadcasterSupported,
   type NativeBroadcastStats,
   type NativeQualityOptions,
 } from '../services/nativeBroadcaster';
-import { SignalingClient, type ConnectionState } from '../services/signalingClient';
+import {
+  resolveClientToken,
+  SignalingClient,
+  type ConnectionState,
+} from '../services/signalingClient';
 import {
   WebRTCManager,
   type CaptureSurface,
@@ -16,9 +25,13 @@ import {
 
 export interface RoomSessionState {
   connectionState: ConnectionState;
+  hasJoined: boolean;
   roomId: string;
   selfId: string;
+  ownerId: string | null;
+  isOwner: boolean;
   participants: RoomParticipant[];
+  bannedUsers: BannedParticipant[];
   nativeBroadcasterAvailable: boolean;
   isSharing: boolean;
   isNativeBroadcasting: boolean;
@@ -46,16 +59,24 @@ export interface RoomSessionActions {
   stopSharing: () => void;
   watchBroadcaster: (broadcasterId: string) => void;
   stopWatching: () => void;
+  kickUser: (targetUserId: string) => void;
+  banUser: (targetUserId: string) => void;
+  unbanUser: (banId: string) => void;
   dismissError: () => void;
 }
 
 export function useRoomSession(
   roomId: string,
   userName: string,
+  onModerated?: (notice: string) => void,
+  onJoined?: () => void,
 ): RoomSessionState & RoomSessionActions {
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
+  const [hasJoined, setHasJoined] = useState(false);
   const [selfId, setSelfId] = useState('');
+  const [ownerId, setOwnerId] = useState<string | null>(null);
   const [participants, setParticipants] = useState<RoomParticipant[]>([]);
+  const [bannedUsers, setBannedUsers] = useState<BannedParticipant[]>([]);
   const [nativeBroadcasterAvailable, setNativeBroadcasterAvailable] = useState(false);
   const [isSharing, setIsSharing] = useState(false);
   const [isNativeBroadcasting, setIsNativeBroadcasting] = useState(false);
@@ -74,6 +95,12 @@ export function useRoomSession(
 
   const signalingRef = useRef<SignalingClient | null>(null);
   const webrtcRef = useRef<WebRTCManager | null>(null);
+  const hasJoinedRef = useRef(false);
+  const handledTerminalExitRef = useRef(false);
+  const onModeratedRef = useRef(onModerated);
+  const onJoinedRef = useRef(onJoined);
+  onModeratedRef.current = onModerated;
+  onJoinedRef.current = onJoined;
 
   useEffect(() => {
     let active = true;
@@ -88,18 +115,39 @@ export function useRoomSession(
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    hasJoinedRef.current = false;
+    handledTerminalExitRef.current = false;
+    setHasJoined(false);
+
+    const failBeforeJoin = (notice: string) => {
+      if (cancelled || handledTerminalExitRef.current) return;
+      handledTerminalExitRef.current = true;
+      webrtcRef.current?.destroy();
+      signalingRef.current?.disconnect();
+      onModeratedRef.current?.(notice);
+    };
+
     const signaling = new SignalingClient({
       onStateChange: (state) => {
         setConnectionState(state);
         if (state === 'error') {
-          setErrorMessage('Signaling connection error. Ensure the signaling server is running.');
+          const msg = 'Signaling connection error. Ensure the signaling server is running.';
+          if (!hasJoinedRef.current) {
+            failBeforeJoin(msg);
+          } else {
+            setErrorMessage(msg);
+          }
         }
       },
       onOpen: () => {
         setErrorMessage(null);
-        signaling.send({
-          type: 'join-room',
-          payload: { roomId, userName },
+        void resolveClientToken().then((clientToken) => {
+          if (cancelled) return;
+          signaling.send({
+            type: 'join-room',
+            payload: { roomId, userName, clientToken },
+          });
         });
       },
       onMessage: (message: ServerToClientMessage) => {
@@ -108,11 +156,23 @@ export function useRoomSession(
 
         switch (message.type) {
           case 'room-state': {
+            if (!hasJoinedRef.current) {
+              hasJoinedRef.current = true;
+              setHasJoined(true);
+              onJoinedRef.current?.();
+            }
             if (message.payload.selfId) {
               setSelfId(message.payload.selfId);
               webrtc.setSelfId(message.payload.selfId);
             }
+            if (message.payload.ownerId !== undefined) {
+              setOwnerId(message.payload.ownerId ?? null);
+            } else {
+              const foundOwner = message.payload.users.find((u) => u.isOwner);
+              setOwnerId(foundOwner?.id ?? null);
+            }
             setParticipants(message.payload.users);
+            setBannedUsers(message.payload.bannedUsers ?? []);
 
             // If the broadcaster we're watching left or stopped sharing, tear down cleanly.
             const currentBroadcasterId = webrtc.getWatchingBroadcasterId();
@@ -167,13 +227,29 @@ export function useRoomSession(
             break;
           }
 
+          case 'room-moderated': {
+            handledTerminalExitRef.current = true;
+            webrtc.destroy();
+            signaling.disconnect();
+            onModeratedRef.current?.(message.payload.message);
+            break;
+          }
+
           case 'error': {
-            setErrorMessage(message.payload.message);
+            if (!hasJoinedRef.current) {
+              failBeforeJoin(message.payload.message);
+            } else {
+              setErrorMessage(message.payload.message);
+            }
             break;
           }
         }
       },
       onClose: () => {
+        if (!hasJoinedRef.current && !cancelled && !handledTerminalExitRef.current) {
+          failBeforeJoin('Connection closed before joining the room.');
+          return;
+        }
         webrtcRef.current?.destroy();
         setIsSharing(false);
         setIsNativeBroadcasting(false);
@@ -232,6 +308,7 @@ export function useRoomSession(
     window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
+      cancelled = true;
       window.removeEventListener('beforeunload', handleBeforeUnload);
       webrtc.destroy();
       signaling.disconnect();
@@ -297,15 +374,42 @@ export function useRoomSession(
     webrtcRef.current?.stopWatching(true);
   }, []);
 
+  const kickUser = useCallback((targetUserId: string) => {
+    signalingRef.current?.send({
+      type: 'kick-user',
+      payload: { targetUserId },
+    });
+  }, []);
+
+  const banUser = useCallback((targetUserId: string) => {
+    signalingRef.current?.send({
+      type: 'ban-user',
+      payload: { targetUserId },
+    });
+  }, []);
+
+  const unbanUser = useCallback((banId: string) => {
+    signalingRef.current?.send({
+      type: 'unban-user',
+      payload: { banId },
+    });
+  }, []);
+
   const dismissError = useCallback(() => {
     setErrorMessage(null);
   }, []);
 
+  const isOwner = Boolean(selfId && ownerId && selfId === ownerId);
+
   return {
     connectionState,
+    hasJoined,
     roomId,
     selfId,
+    ownerId,
+    isOwner,
     participants,
+    bannedUsers,
     nativeBroadcasterAvailable,
     isSharing,
     isNativeBroadcasting,
@@ -330,6 +434,9 @@ export function useRoomSession(
     stopSharing,
     watchBroadcaster,
     stopWatching,
+    kickUser,
+    banUser,
+    unbanUser,
     dismissError,
   };
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   CAPTURE_PRESETS,
   ROOM_LIMITS,
+  type BannedParticipant,
   type CapturePreset,
   type RoomParticipant,
 } from '@ssp/shared';
@@ -28,8 +29,10 @@ const LEGACY_CAPTURE_STORAGE_KEY = 'ssp.useLegacyCapture';
 interface RoomSidebarProps {
   roomId: string;
   selfId: string;
+  isOwner: boolean;
   connectionState: ConnectionState;
   participants: RoomParticipant[];
+  bannedUsers: BannedParticipant[];
   nativeBroadcasterAvailable: boolean;
   isSharing: boolean;
   isNativeBroadcasting: boolean;
@@ -50,6 +53,9 @@ interface RoomSidebarProps {
   onStopSharing: () => void;
   onWatchBroadcaster: (broadcasterId: string) => void;
   onStopWatching: () => void;
+  onKickUser: (targetUserId: string) => void;
+  onBanUser: (targetUserId: string) => void;
+  onUnbanUser: (banId: string) => void;
   onLeaveRoom: () => void;
 }
 
@@ -105,8 +111,10 @@ function readInitialLegacyPref(): boolean {
 export function RoomSidebar({
   roomId,
   selfId,
+  isOwner,
   connectionState,
   participants,
+  bannedUsers,
   nativeBroadcasterAvailable,
   isSharing,
   isNativeBroadcasting,
@@ -127,6 +135,9 @@ export function RoomSidebar({
   onStopSharing,
   onWatchBroadcaster,
   onStopWatching,
+  onKickUser,
+  onBanUser,
+  onUnbanUser,
   onLeaveRoom,
 }: RoomSidebarProps) {
   const [legacyPresetId, setLegacyPresetId] = useState<CapturePreset['id']>('1080p30');
@@ -579,6 +590,11 @@ export function RoomSidebar({
                         {isSelf && <span className="self-tag"> (You)</span>}
                       </span>
                       <span className="roster-status">
+                        {participant.isOwner && (
+                          <span className="owner-badge" title="Room Owner">
+                            OWNER
+                          </span>
+                        )}
                         {participant.isSharing ? (
                           <span className="live-badge">LIVE</span>
                         ) : (
@@ -588,23 +604,72 @@ export function RoomSidebar({
                     </div>
                   </div>
 
-                  {participant.isSharing && !isSelf && (
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${isWatchingThis ? 'btn-secondary' : 'btn-watch'}`}
-                      onClick={() =>
-                        isWatchingThis
-                          ? onStopWatching()
-                          : onWatchBroadcaster(participant.id)
-                      }
-                    >
-                      {isWatchingThis ? 'Watching' : 'Watch'}
-                    </button>
-                  )}
+                  <div className="roster-actions">
+                    {participant.isSharing && !isSelf && (
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${isWatchingThis ? 'btn-secondary' : 'btn-watch'}`}
+                        onClick={() =>
+                          isWatchingThis
+                            ? onStopWatching()
+                            : onWatchBroadcaster(participant.id)
+                        }
+                      >
+                        {isWatchingThis ? 'Watching' : 'Watch'}
+                      </button>
+                    )}
+
+                    {isOwner && !isSelf && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() => onKickUser(participant.id)}
+                          title={`Kick ${participant.name} from the room`}
+                        >
+                          Kick
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger-outline btn-xs"
+                          onClick={() => onBanUser(participant.id)}
+                          title={`Ban ${participant.name} from rejoining this room`}
+                        >
+                          Ban
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </li>
               );
             })}
           </ul>
+
+          {isOwner && bannedUsers.length > 0 && (
+            <div className="banned-section">
+              <div className="roster-header banned-header">
+                <span>Banned</span>
+                <span className="roster-count">{bannedUsers.length}</span>
+              </div>
+              <ul className="banned-list">
+                {bannedUsers.map((banned) => (
+                  <li key={banned.banId} className="banned-item">
+                    <span className="banned-name" title={banned.name}>
+                      {banned.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() => onUnbanUser(banned.banId)}
+                      title={`Unban ${banned.name}`}
+                    >
+                      Unban
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </section>
       </aside>
 

@@ -40,9 +40,9 @@ class TestPeer {
     });
   }
 
-  static connect(url: string): Promise<TestPeer> {
+  static connect(url: string, headers?: Record<string, string>): Promise<TestPeer> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(url, headers ? { headers } : undefined);
       ws.once('open', () => resolve(new TestPeer(ws)));
       ws.once('error', reject);
     });
@@ -129,6 +129,76 @@ describe('RoomManager', () => {
     // When Charlie leaves, Bob should be notified to stop watching
     const leave = rm.leaveRoom('c');
     assert.equal(leave?.stoppedWatchingBroadcasterId, 'b');
+  });
+
+  it('keeps room ownership tied to the original creator token and supports kick, ban, and unban', () => {
+    const rm = new RoomManager();
+    const join1 = rm.tryJoinRoom('mod-room', 'u1', 'Alice', {
+      clientToken: 'tok-alice',
+      ip: '203.0.113.10',
+    });
+    assert.equal(join1.ok, true);
+    if (!join1.ok) return;
+    assert.equal(join1.snapshot.ownerId, 'u1');
+    assert.equal(join1.snapshot.users[0]?.isOwner, true);
+
+    const join2 = rm.tryJoinRoom('mod-room', 'u2', 'Bob', {
+      clientToken: 'tok-bob',
+      ip: '198.51.100.22',
+    });
+    assert.equal(join2.ok, true);
+
+    // Non-owner cannot kick or ban
+    assert.deepEqual(rm.kickParticipant('u2', 'u1'), { ok: false, reason: 'not-owner' });
+    assert.deepEqual(rm.banParticipant('u2', 'u1'), { ok: false, reason: 'not-owner' });
+
+    // Owner leaves while Bob stays -> no owner while creator is away
+    const aliceLeave = rm.leaveRoom('u1');
+    assert.equal(aliceLeave?.ownerId, null);
+    assert.equal(aliceLeave?.remainingUsers[0]?.isOwner, false);
+
+    // Creator reconnects with same clientToken -> ownership is restored
+    const aliceRejoin = rm.tryJoinRoom('mod-room', 'u1-new', 'Alice', {
+      clientToken: 'tok-alice',
+      ip: '203.0.113.10',
+    });
+    assert.equal(aliceRejoin.ok, true);
+    if (!aliceRejoin.ok) return;
+    assert.equal(aliceRejoin.snapshot.ownerId, 'u1-new');
+
+    // Ban Bob -> blocks both Bob's clientToken and Bob's IP
+    const banRes = rm.banParticipant('u1-new', 'u2');
+    assert.equal(banRes.ok, true);
+    if (!banRes.ok) return;
+    assert.equal(banRes.leaveResult.bannedUsers.length, 1);
+    const banId = banRes.leaveResult.bannedUsers[0]!.banId;
+
+    // Bob cannot rejoin with same token (even from a new IP)
+    assert.deepEqual(
+      rm.tryJoinRoom('mod-room', 'u2-retry1', 'Bob', {
+        clientToken: 'tok-bob',
+        ip: '198.51.100.99',
+      }),
+      { ok: false, reason: 'banned' },
+    );
+
+    // Bob cannot rejoin from same IP (even with a new token)
+    assert.deepEqual(
+      rm.tryJoinRoom('mod-room', 'u2-retry2', 'BobIncognito', {
+        clientToken: 'tok-bob-incognito',
+        ip: '198.51.100.22',
+      }),
+      { ok: false, reason: 'banned' },
+    );
+
+    // Owner unbans Bob -> Bob can rejoin
+    const unbanRes = rm.unbanParticipant('u1-new', banId);
+    assert.equal(unbanRes.ok, true);
+    const bobRejoin = rm.tryJoinRoom('mod-room', 'u2-retry3', 'Bob', {
+      clientToken: 'tok-bob',
+      ip: '198.51.100.22',
+    });
+    assert.equal(bobRejoin.ok, true);
   });
 });
 
@@ -255,6 +325,97 @@ describe('SignalingServer end-to-end flows', () => {
       assert.deepEqual(signaling.roomManager.getStats(), { rooms: 0, participants: 0 });
     } finally {
       await Promise.all([peerA.close(), peerB.close(), peerC.close()]);
+    }
+  });
+
+  it('enforces room owner kick, ban (by token and CF-Connecting-IP), and unban over WebSocket', async () => {
+    const owner = await TestPeer.connect(wsUrl, { 'cf-connecting-ip': '203.0.113.1' });
+    const guest = await TestPeer.connect(wsUrl, { 'cf-connecting-ip': '198.51.100.50' });
+    const bannedRetryToken = await TestPeer.connect(wsUrl, { 'cf-connecting-ip': '198.51.100.99' });
+    const bannedRetryIp = await TestPeer.connect(wsUrl, { 'cf-connecting-ip': '198.51.100.50' });
+
+    try {
+      owner.send({
+        type: 'join-room',
+        payload: { roomId: 'vip', userName: 'Host', clientToken: 'tok-host' },
+      });
+      const hostState1 = await owner.nextMessage('room-state');
+      const hostId = hostState1.payload.selfId!;
+      assert.equal(hostState1.payload.ownerId, hostId);
+
+      guest.send({
+        type: 'join-room',
+        payload: { roomId: 'vip', userName: 'Guest', clientToken: 'tok-guest' },
+      });
+      const [guestState1] = await Promise.all([
+        guest.nextMessage('room-state'),
+        owner.nextMessage('room-state'),
+      ]);
+      const guestId = guestState1.payload.selfId!;
+
+      // Kick guest -> guest receives room-moderated (kicked), but can rejoin
+      owner.send({ type: 'kick-user', payload: { targetUserId: guestId } });
+      const [kickNotice] = await Promise.all([
+        guest.nextMessage('room-moderated'),
+        owner.nextMessage('room-state'),
+      ]);
+      assert.equal(kickNotice.payload.action, 'kicked');
+
+      // Guest rejoins after kick -> allowed
+      guest.send({
+        type: 'join-room',
+        payload: { roomId: 'vip', userName: 'Guest', clientToken: 'tok-guest' },
+      });
+      const [guestState2] = await Promise.all([
+        guest.nextMessage('room-state'),
+        owner.nextMessage('room-state'),
+      ]);
+      const guestId2 = guestState2.payload.selfId!;
+
+      // Owner bans guest -> guest receives room-moderated (banned), owner receives bannedUsers list
+      owner.send({ type: 'ban-user', payload: { targetUserId: guestId2 } });
+      const [banNotice, hostStateAfterBan] = await Promise.all([
+        guest.nextMessage('room-moderated'),
+        owner.nextMessage('room-state'),
+      ]);
+      assert.equal(banNotice.payload.action, 'banned');
+      assert.equal(hostStateAfterBan.payload.bannedUsers?.length, 1);
+      const banId = hostStateAfterBan.payload.bannedUsers![0]!.banId;
+
+      // Retry with same clientToken on different IP -> rejected with room-moderated (banned)
+      bannedRetryToken.send({
+        type: 'join-room',
+        payload: { roomId: 'vip', userName: 'GuestAltIp', clientToken: 'tok-guest' },
+      });
+      const rejectByToken = await bannedRetryToken.nextMessage('room-moderated');
+      assert.equal(rejectByToken.payload.action, 'banned');
+
+      // Retry with new clientToken on same IP -> rejected with room-moderated (banned)
+      bannedRetryIp.send({
+        type: 'join-room',
+        payload: { roomId: 'vip', userName: 'GuestIncognito', clientToken: 'tok-new' },
+      });
+      const rejectByIp = await bannedRetryIp.nextMessage('room-moderated');
+      assert.equal(rejectByIp.payload.action, 'banned');
+
+      // Owner unbans guest -> guest can join again
+      owner.send({ type: 'unban-user', payload: { banId } });
+      const hostStateAfterUnban = await owner.nextMessage('room-state');
+      assert.equal(hostStateAfterUnban.payload.bannedUsers?.length, 0);
+
+      bannedRetryIp.send({
+        type: 'join-room',
+        payload: { roomId: 'vip', userName: 'GuestUnbanned', clientToken: 'tok-guest' },
+      });
+      const rejoinedState = await bannedRetryIp.nextMessage('room-state');
+      assert.equal(rejoinedState.payload.users.length, 2);
+    } finally {
+      await Promise.all([
+        owner.close(),
+        guest.close(),
+        bannedRetryToken.close(),
+        bannedRetryIp.close(),
+      ]);
     }
   });
 });
