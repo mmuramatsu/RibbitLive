@@ -22,7 +22,7 @@ use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 use libwebrtc::video_source::native::NativeVideoSource;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -274,6 +274,40 @@ pub struct CaptureSession {
     intentional_stop: Arc<AtomicBool>,
 }
 
+fn resolve_wgc_capabilities(
+    wgc_interval: Duration,
+) -> (
+    CursorCaptureSettings,
+    DrawBorderSettings,
+    MinimumUpdateIntervalSettings,
+) {
+    let cursor = if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
+        CursorCaptureSettings::WithCursor
+    } else {
+        CursorCaptureSettings::Default
+    };
+
+    // Removing the yellow capture border requires Windows 11 (GraphicsCaptureSession.IsBorderRequired).
+    // Fall back to Default on Windows 10 so native capture still runs without WebView2's popup.
+    let draw_border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    };
+
+    // GraphicsCaptureSession.MinUpdateInterval requires Windows 11 24H2 (Build 26100+).
+    // On older Windows 10 / Windows 11 builds, fall back to Default and let our software pacer
+    // in `on_frame_arrived` enforce target FPS.
+    let min_interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false)
+    {
+        MinimumUpdateIntervalSettings::Custom(wgc_interval)
+    } else {
+        MinimumUpdateIntervalSettings::Default
+    };
+
+    (cursor, draw_border, min_interval)
+}
+
 impl CaptureSession {
     pub fn start(
         target: &ResolvedCaptureTarget,
@@ -288,6 +322,8 @@ impl CaptureSession {
         // Set WGC minimum update interval slightly below target frame interval so
         // software pacing owns exact target FPS and live FPS upgrades work cleanly.
         let wgc_interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(60)));
+        let (cursor_settings, draw_border_settings, min_interval_settings) =
+            resolve_wgc_capabilities(wgc_interval);
         let intentional_stop = Arc::new(AtomicBool::new(false));
 
         let flags = HandlerFlags {
@@ -304,10 +340,10 @@ impl CaptureSession {
                 let monitor = Monitor::from_raw_hmonitor(*hmonitor_raw as *mut c_void);
                 let settings = Settings::new(
                     monitor,
-                    CursorCaptureSettings::WithCursor,
-                    DrawBorderSettings::WithoutBorder,
+                    cursor_settings,
+                    draw_border_settings,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(wgc_interval),
+                    min_interval_settings,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
                     flags,
@@ -319,10 +355,10 @@ impl CaptureSession {
                 let window = Window::from_raw_hwnd(*hwnd_raw as *mut c_void);
                 let settings = Settings::new(
                     window,
-                    CursorCaptureSettings::WithCursor,
-                    DrawBorderSettings::WithoutBorder,
+                    cursor_settings,
+                    draw_border_settings,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(wgc_interval),
+                    min_interval_settings,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
                     flags,
