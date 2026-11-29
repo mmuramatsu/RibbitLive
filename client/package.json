@@ -10,11 +10,13 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
-    "desktop:build": "tauri build"
+    "desktop:build": "node ../scripts/tauri-build.mjs"
   },
   "dependencies": {
     "@ribbitlive/shared": "*",
     "@tauri-apps/api": "^2.12.5",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

@@ -1,10 +1,13 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+import type { Update } from '@tauri-apps/plugin-updater';
 import { sanitizeRoomId, sanitizeUserName } from '@ribbitlive/shared';
 import {
   isPackagedDesktopApp,
   resolveSignalingUrl,
   saveSignalingUrl,
 } from '../services/signalingClient';
+import { checkForAppUpdate, getDesktopAppVersion } from '../services/updater';
+import { UpdatePrompt } from './UpdatePrompt';
 
 interface LobbyProps {
   initialRoomId: string;
@@ -33,9 +36,33 @@ export function Lobby({
     isPackagedDesktop ? resolveSignalingUrl() : '',
   );
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getDesktopAppVersion().then((v) => {
+      if (active && v) {
+        setAppVersion(v);
+      }
+    });
+    if (isPackagedDesktop) {
+      void checkForAppUpdate(false).then((update) => {
+        if (active && update) {
+          setAvailableUpdate(update);
+        }
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [isPackagedDesktop]);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (isInstallingUpdate) return;
+
     const cleanRoom = sanitizeRoomId(roomId);
     const cleanName = sanitizeUserName(userName);
 
@@ -60,6 +87,8 @@ export function Lobby({
     onJoin(cleanRoom, cleanName);
   };
 
+  const formDisabled = isJoining || isInstallingUpdate;
+
   return (
     <main className="lobby-shell">
       <section className="lobby-card">
@@ -67,12 +96,21 @@ export function Lobby({
           <span className="brand-dot" aria-hidden="true" />
           <h1>Ribbit Live</h1>
           <span className="badge-subtle">P2P Screen Share</span>
+          {appVersion && <span className="badge-subtle">v{appVersion}</span>}
         </div>
 
         <p className="lobby-subtitle">
           Join an ephemeral room to share your screen with system or tab audio over direct WebRTC
           peer-to-peer connections.
         </p>
+
+        {availableUpdate && (
+          <UpdatePrompt
+            update={availableUpdate}
+            onDismiss={() => setAvailableUpdate(null)}
+            onInstallingChange={setIsInstallingUpdate}
+          />
+        )}
 
         {moderationNotice && (
           <p className="inline-error" role="alert" style={{ marginBottom: '1rem' }}>
@@ -90,6 +128,7 @@ export function Lobby({
               onChange={(e) => setUserName(e.target.value)}
               placeholder="e.g. Alex"
               maxLength={40}
+              disabled={formDisabled}
               autoFocus
               required
             />
@@ -105,11 +144,13 @@ export function Lobby({
                 onChange={(e) => setRoomId(e.target.value)}
                 placeholder="e.g. design-review"
                 maxLength={64}
+                disabled={formDisabled}
                 required
               />
               <button
                 type="button"
                 className="btn btn-secondary"
+                disabled={formDisabled}
                 onClick={() => setRoomId(generateRoomId())}
               >
                 Generate
@@ -126,6 +167,7 @@ export function Lobby({
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
                 placeholder="ws://localhost:3001/ws"
+                disabled={formDisabled}
                 required
               />
             </div>
@@ -137,7 +179,7 @@ export function Lobby({
             </p>
           )}
 
-          <button type="submit" className="btn btn-primary btn-full" disabled={isJoining}>
+          <button type="submit" className="btn btn-primary btn-full" disabled={formDisabled}>
             {isJoining
               ? 'Joining Room...'
               : initialRoomId

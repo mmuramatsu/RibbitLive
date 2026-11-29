@@ -86,6 +86,24 @@ npm run desktop:build
 
 Installers are generated in `client/src-tauri/target/release/bundle/`.
 
+#### Auto-Updates & GitHub Releases (`mmuramatsu/RibbitLive`)
+
+The packaged desktop app checks `https://github.com/mmuramatsu/RibbitLive/releases/latest/download/latest.json` on startup in the Lobby using `tauri-plugin-updater` and prompts the user to download, verify (Ed25519), and passively install newer versions.
+
+To publish a new release via [`.github/workflows/release.yml`](./.github/workflows/release.yml):
+
+1. In your GitHub repository **Settings → Secrets and variables → Actions**, add:
+   - Secret `TAURI_SIGNING_PRIVATE_KEY`: contents of your local private key (`~/.tauri/ribbitlive.key`).
+   - *(Optional)* Variable `VITE_WS_URL`: default `wss://` signaling URL baked into packaged builds.
+2. Bump the version, commit, and push a `v*` tag:
+   ```bash
+   npm run version:bump -- 0.2.0
+   git commit -am "chore(release): v0.2.0"
+   git tag v0.2.0
+   git push origin main --tags
+   ```
+3. Review the generated **Draft** release on GitHub Releases and click **Publish release** to make it live to auto-updaters.
+
 ### LAN Testing Over HTTPS (SRS NFR-2.1)
 
 Modern browsers restrict `getDisplayMedia()` to secure contexts (`http://localhost` or `https://`). To test across devices on your LAN:

@@ -17,7 +17,8 @@
     "desktop:build": "npm run build:shared && npm run desktop:build --workspace=@ribbitlive/client",
     "build": "npm run build:shared && npm run build --workspace=@ribbitlive/server && npm run build --workspace=@ribbitlive/client",
     "typecheck": "npm run build:shared && npm run typecheck --workspace=@ribbitlive/server && npm run typecheck --workspace=@ribbitlive/client",
-    "test": "npm run build:shared && npm run test --workspace=@ribbitlive/server"
+    "test": "npm run build:shared && npm run test --workspace=@ribbitlive/server",
+    "version:bump": "node scripts/bump-version.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
