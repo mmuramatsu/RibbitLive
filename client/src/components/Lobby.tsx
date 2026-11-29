@@ -93,7 +93,14 @@ export function Lobby({
     <main className="lobby-shell">
       <section className="lobby-card">
         <div className="lobby-brand">
-          <span className="brand-dot" aria-hidden="true" />
+          <img
+            src="/favicon.png"
+            alt=""
+            aria-hidden="true"
+            className="brand-icon"
+            width={34}
+            height={34}
+          />
           <h1>Ribbit Live</h1>
           <span className="badge-subtle">P2P Screen Share</span>
           {appVersion && <span className="badge-subtle">v{appVersion}</span>}
