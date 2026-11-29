@@ -707,7 +707,7 @@ impl ActiveStream {
 }
 
 /// Primary capture mode (Windows 10 build 20348+ / Windows 11):
-/// - `LoopbackTarget::AllExceptSelf(own_pid)`: captures all system audio EXCEPT SSP + WebView2.
+/// - `LoopbackTarget::AllExceptSelf(own_pid)`: captures all system audio EXCEPT Ribbit Live + WebView2.
 /// - `LoopbackTarget::IncludeProcessTree(app_pid)`: captures ONLY `app_pid` + its child tree
 ///   (e.g. VLC only, excluding Discord, browsers, and system notifications).
 fn open_process_loopback(
@@ -1058,7 +1058,7 @@ where
     let (ready_tx, ready_rx) = mpsc::channel::<Result<CaptureMode, String>>();
 
     let join = thread::Builder::new()
-        .name("ssp-wasapi-capture".to_string())
+        .name("ribbit-live-wasapi-capture".to_string())
         .spawn(move || {
             let _com = match ComGuard::init_mta() {
                 Ok(g) => g,
@@ -1332,7 +1332,7 @@ mod tests {
         let apps = list_audio_apps_impl(own_pid).expect("list_audio_apps should succeed");
         assert!(
             apps.iter().all(|a| a.pid != own_pid),
-            "list_audio_apps must never include SSP's own PID"
+            "list_audio_apps must never include Ribbit Live's own PID"
         );
     }
 }

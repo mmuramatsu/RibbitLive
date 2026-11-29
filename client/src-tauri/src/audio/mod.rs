@@ -35,7 +35,7 @@ pub struct AudioAppInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopbackTarget {
-    /// Capture all system audio EXCEPT SSP (`own_pid`) and its child process tree.
+    /// Capture all system audio EXCEPT Ribbit Live (`own_pid`) and its child process tree.
     AllExceptSelf(u32),
     /// Capture ONLY the target app (`target_pid`) and its child process tree (excludes Discord/other apps).
     IncludeProcessTree(u32),

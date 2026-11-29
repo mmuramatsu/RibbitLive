@@ -169,7 +169,7 @@ export function SourcePicker({
     audioValue === 'auto' && selectedSource
       ? selectedSource.kind === 'window'
         ? `Auto audio: isolates ${selectedSource.appName} only`
-        : 'Auto audio: captures all system audio except SSP'
+        : 'Auto audio: captures all system audio except Ribbit Live'
       : null;
 
   return (
@@ -361,7 +361,7 @@ export function SourcePicker({
               disabled={submitting}
             >
               <option value="auto">Auto (shared window only, else all)</option>
-              <option value="all">All system audio (except SSP)</option>
+              <option value="all">All system audio (except Ribbit Live)</option>
               <option value="off">Off (video only)</option>
               {audioApps.length > 0 && (
                 <optgroup label="Specific App Only">

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { RoomParticipant } from '@ssp/shared';
+import type { RoomParticipant } from '@ribbitlive/shared';
 import type { StreamStats } from '../services/webrtcManager';
 
 interface MainStageProps {

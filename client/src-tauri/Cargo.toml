@@ -1,11 +1,11 @@
 [package]
-name = "ssp-desktop"
+name = "ribbit-live"
 version = "0.1.0"
-description = "SSP Desktop — Real-Time P2P Screen Sharing"
+description = "Ribbit Live — Real-Time P2P Screen Sharing"
 edition = "2021"
 
 [lib]
-name = "ssp_desktop_lib"
+name = "ribbit_live_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

@@ -7,7 +7,7 @@ import {
   type IceCandidatePayload,
   type PeerRole,
   type SessionDescriptionPayload,
-} from '@ssp/shared';
+} from '@ribbitlive/shared';
 import {
   isNativeAudioAvailable,
   prepareNativeAudioContext,
@@ -387,7 +387,7 @@ export class WebRTCManager {
         this.nativeUnlisten = null;
       }
       const detail = err instanceof Error ? err.message : String(err);
-      console.error('[SSP] Native broadcaster start failed:', err);
+      console.error('[Ribbit Live] Native broadcaster start failed:', err);
 
       if (request.fallbackToBrowserOnFailure) {
         this.callbacks.onError(
@@ -442,7 +442,7 @@ export class WebRTCManager {
     try {
       await invokeUpdateNativeQuality(options);
     } catch (err) {
-      console.warn('[SSP] updateNativeQuality failed:', err);
+      console.warn('[Ribbit Live] updateNativeQuality failed:', err);
     }
   }
 
@@ -514,7 +514,7 @@ export class WebRTCManager {
         },
       });
     } catch (err) {
-      console.warn(`[SSP] Failed to renegotiate outbound peer ${viewerId}:`, err);
+      console.warn(`[Ribbit Live] Failed to renegotiate outbound peer ${viewerId}:`, err);
     }
   }
 
@@ -528,7 +528,7 @@ export class WebRTCManager {
       if (sender) {
         tasks.push(
           sender.replaceTrack(audioTrack).catch((err) => {
-            console.warn(`[SSP] replaceTrack(audio) failed for viewer ${viewerId}:`, err);
+            console.warn(`[Ribbit Live] replaceTrack(audio) failed for viewer ${viewerId}:`, err);
           }),
         );
       } else if (audioTrack) {
@@ -625,7 +625,7 @@ export class WebRTCManager {
           if (fallbackErr instanceof DOMException && fallbackErr.name === 'NotAllowedError') {
             return null;
           }
-          console.error('[SSP] getDisplayMedia fallback failed:', fallbackErr);
+          console.error('[Ribbit Live] getDisplayMedia fallback failed:', fallbackErr);
           const name = fallbackErr instanceof DOMException ? fallbackErr.name : 'Error';
           const message =
             fallbackErr instanceof Error ? fallbackErr.message : 'Failed to start screen capture.';
@@ -636,7 +636,7 @@ export class WebRTCManager {
         // The OS audio loopback failed to open (on Windows this is Chromium's WASAPI
         // loopback rejecting a multi-channel 5.1/7.1 default output device). Video
         // capture itself was fine, so don't abort the whole share: retry video-only.
-        console.warn('[SSP] System audio capture failed, retrying video-only:', err);
+        console.warn('[Ribbit Live] System audio capture failed, retrying video-only:', err);
         try {
           stream = await navigator.mediaDevices.getDisplayMedia({
             video: videoConstraints,
@@ -646,7 +646,7 @@ export class WebRTCManager {
           if (retryErr instanceof DOMException && retryErr.name === 'NotAllowedError') {
             return null;
           }
-          console.error('[SSP] Video-only getDisplayMedia retry failed:', retryErr);
+          console.error('[Ribbit Live] Video-only getDisplayMedia retry failed:', retryErr);
           const name = retryErr instanceof DOMException ? retryErr.name : 'Error';
           const message =
             retryErr instanceof Error ? retryErr.message : 'Failed to start screen capture.';
@@ -660,7 +660,7 @@ export class WebRTCManager {
           'mmsys.cpl > Configure, or disable 7.1 Surround in Logitech G HUB), or share a ' +
           'browser tab with "Share tab audio" instead.';
       } else {
-        console.error('[SSP] getDisplayMedia failed:', err);
+        console.error('[Ribbit Live] getDisplayMedia failed:', err);
         const name = err instanceof DOMException ? err.name : 'Error';
         const message = err instanceof Error ? err.message : 'Failed to start screen capture.';
         this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
@@ -732,7 +732,7 @@ export class WebRTCManager {
     this.lastVideoTrackLabel = videoTrack.label ?? '';
 
     // Desktop (Tauri): attach native WASAPI audio track — either a single app's
-    // process tree (excludes Discord/other apps) or all system audio except SSP.
+    // process tree (excludes Discord/other apps) or all system audio except Ribbit Live.
     if (wantsNativeAudio) {
       try {
         const { targetPid, targetLabel } = await this.resolveDesktopAudioTarget(
@@ -748,10 +748,10 @@ export class WebRTCManager {
         );
         stream.addTrack(nativeCapture.track);
         console.info(
-          `[SSP] Native audio started (${nativeCapture.mode}, targetPid=${nativeCapture.targetPid ?? 'all'})`,
+          `[Ribbit Live] Native audio started (${nativeCapture.mode}, targetPid=${nativeCapture.targetPid ?? 'all'})`,
         );
       } catch (err) {
-        console.warn('[SSP] Native audio capture failed, sharing video-only:', err);
+        console.warn('[Ribbit Live] Native audio capture failed, sharing video-only:', err);
         const detail = err instanceof Error ? err.message : String(err);
         audioWarning = `Sharing video without audio: native audio capture failed (${detail}).`;
       }
@@ -848,7 +848,7 @@ export class WebRTCManager {
       if (videoSender) {
         replaceTasks.push(
           videoSender.replaceTrack(newVideoTrack).catch((err) => {
-            console.warn(`[SSP] replaceTrack(video) failed for viewer ${viewerId}:`, err);
+            console.warn(`[Ribbit Live] replaceTrack(video) failed for viewer ${viewerId}:`, err);
           }),
         );
       }
@@ -911,7 +911,7 @@ export class WebRTCManager {
           this.localStream.addTrack(nativeCapture.track);
           await this.syncAudioTrackToOutboundPeers(nativeCapture.track);
         } catch (err) {
-          console.warn('[SSP] Failed to start native audio during Change Source:', err);
+          console.warn('[Ribbit Live] Failed to start native audio during Change Source:', err);
           const detail = err instanceof Error ? err.message : String(err);
           audioWarning = `Switched video without audio: native audio failed (${detail}).`;
         }

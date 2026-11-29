@@ -76,15 +76,15 @@ getStats = () => signaling.roomManager.getStats();
 server.listen(PORT, HOST, () => {
   const proto = useTls ? 'https' : 'http';
   const wsProto = useTls ? 'wss' : 'ws';
-  console.log(`[SSP Signaling] Listening on ${proto}://${HOST}:${PORT}`);
-  console.log(`[SSP Signaling] WebSocket endpoint: ${wsProto}://${HOST}:${PORT}/ws`);
+  console.log(`[Ribbit Live Signaling] Listening on ${proto}://${HOST}:${PORT}`);
+  console.log(`[Ribbit Live Signaling] WebSocket endpoint: ${wsProto}://${HOST}:${PORT}/ws`);
   if (hasClientDist) {
-    console.log(`[SSP Signaling] Serving static client from ${clientDistDir}`);
+    console.log(`[Ribbit Live Signaling] Serving static client from ${clientDistDir}`);
   }
 });
 
 async function shutdown(signal: string): Promise<void> {
-  console.log(`\n[SSP Signaling] Received ${signal}, shutting down...`);
+  console.log(`\n[Ribbit Live Signaling] Received ${signal}, shutting down...`);
   await signaling.close();
   server.close(() => {
     process.exit(0);

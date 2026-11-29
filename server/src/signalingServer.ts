@@ -9,7 +9,7 @@ import {
   serializeMessage,
   type ClientToServerMessage,
   type ServerToClientMessage,
-} from '@ssp/shared';
+} from '@ribbitlive/shared';
 import {
   normalizeIpAddress,
   RoomManager,

@@ -41,7 +41,7 @@ use super::signaling::{
 };
 use super::sources::resolve_source_target;
 
-const STREAM_ID: &str = "ssp-native-stream";
+const STREAM_ID: &str = "ribbit-live-native-stream";
 const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
 /// 10 ms at 48 kHz stereo = 480 frames * 2 channels = 960 i16 samples.
 const AUDIO_10MS_SAMPLES: usize = (audio::SAMPLE_RATE as usize / 100) * (audio::CHANNELS as usize);
@@ -378,7 +378,7 @@ impl NativeBroadcaster {
             },
             true, // is_screencast
         );
-        let video_track = factory.create_video_track("ssp-native-video", video_source.clone());
+        let video_track = factory.create_video_track("ribbit-live-native-video", video_source.clone());
 
         // Use queue_size_ms = 0 (direct synchronous 10 ms fast path). This avoids both
         // extra C++ double-buffering latency and webrtc-sys's InternalSource RepeatingTask
@@ -393,7 +393,7 @@ impl NativeBroadcaster {
             u32::from(audio::CHANNELS),
             0,
         );
-        let audio_track = factory.create_audio_track("ssp-native-audio", audio_source.clone());
+        let audio_track = factory.create_audio_track("ribbit-live-native-audio", audio_source.clone());
 
         let audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>> =
             Arc::new(StdMutex::new(VecDeque::with_capacity(AUDIO_MAX_QUEUED_SAMPLES)));
@@ -404,7 +404,7 @@ impl NativeBroadcaster {
         let rt_handle = tokio::runtime::Handle::current();
 
         let audio_pacer_thread = thread::Builder::new()
-            .name("ssp-audio-pacer".to_string())
+            .name("ribbit-live-audio-pacer".to_string())
             .spawn(move || {
                 let mut frame_samples = vec![0i16; AUDIO_10MS_SAMPLES];
                 let silence = vec![0i16; AUDIO_10MS_SAMPLES];
@@ -490,7 +490,7 @@ impl NativeBroadcaster {
         let ka_last_frame = Arc::clone(&last_frame);
         let ka_source = video_source.clone();
         let keepalive_thread = thread::Builder::new()
-            .name("ssp-video-keepalive".to_string())
+            .name("ribbit-live-video-keepalive".to_string())
             .spawn(move || {
                 while !ka_stop.wait_timeout(Duration::from_millis(500)) {
                     if ka_viewers.load(Ordering::Relaxed) == 0 {

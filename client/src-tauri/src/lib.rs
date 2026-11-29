@@ -78,7 +78,7 @@ pub fn run() {
             _ => PermissionResponse::Default,
         })
         .build(tauri::generate_context!())
-        .expect("error while building SSP desktop application");
+        .expect("error while building Ribbit Live desktop application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {

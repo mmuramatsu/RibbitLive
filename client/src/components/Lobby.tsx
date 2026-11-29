@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { sanitizeRoomId, sanitizeUserName } from '@ssp/shared';
+import { sanitizeRoomId, sanitizeUserName } from '@ribbitlive/shared';
 import {
   isPackagedDesktopApp,
   resolveSignalingUrl,
@@ -65,7 +65,7 @@ export function Lobby({
       <section className="lobby-card">
         <div className="lobby-brand">
           <span className="brand-dot" aria-hidden="true" />
-          <h1>SSP</h1>
+          <h1>Ribbit Live</h1>
           <span className="badge-subtle">P2P Screen Share</span>
         </div>
 

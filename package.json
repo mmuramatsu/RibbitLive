@@ -1,23 +1,23 @@
 {
-  "name": "ssp",
+  "name": "ribbit-live",
   "version": "0.1.0",
   "private": true,
-  "description": "Real-Time P2P Screen Sharing Web Application (WebRTC Selective Mesh PoC)",
+  "description": "Ribbit Live — Real-Time P2P Screen Sharing (WebRTC Selective Mesh)",
   "workspaces": [
     "packages/*",
     "server",
     "client"
   ],
   "scripts": {
-    "build:shared": "npm run build --workspace=@ssp/shared",
-    "dev": "npm run build:shared && concurrently -k -n server,client -c cyan,magenta \"npm run dev --workspace=@ssp/server\" \"npm run dev --workspace=@ssp/client\"",
-    "dev:server": "npm run build:shared && npm run dev --workspace=@ssp/server",
-    "dev:client": "npm run build:shared && npm run dev --workspace=@ssp/client",
-    "desktop:dev": "npm run build:shared && concurrently -k -n server,client,desktop -c cyan,magenta,green \"npm run dev --workspace=@ssp/server\" \"npm run dev --workspace=@ssp/client\" \"npm run desktop:dev --workspace=@ssp/client\"",
-    "desktop:build": "npm run build:shared && npm run desktop:build --workspace=@ssp/client",
-    "build": "npm run build:shared && npm run build --workspace=@ssp/server && npm run build --workspace=@ssp/client",
-    "typecheck": "npm run build:shared && npm run typecheck --workspace=@ssp/server && npm run typecheck --workspace=@ssp/client",
-    "test": "npm run build:shared && npm run test --workspace=@ssp/server"
+    "build:shared": "npm run build --workspace=@ribbitlive/shared",
+    "dev": "npm run build:shared && concurrently -k -n server,client -c cyan,magenta \"npm run dev --workspace=@ribbitlive/server\" \"npm run dev --workspace=@ribbitlive/client\"",
+    "dev:server": "npm run build:shared && npm run dev --workspace=@ribbitlive/server",
+    "dev:client": "npm run build:shared && npm run dev --workspace=@ribbitlive/client",
+    "desktop:dev": "npm run build:shared && concurrently -k -n server,client,desktop -c cyan,magenta,green \"npm run dev --workspace=@ribbitlive/server\" \"npm run dev --workspace=@ribbitlive/client\" \"npm run desktop:dev --workspace=@ribbitlive/client\"",
+    "desktop:build": "npm run build:shared && npm run desktop:build --workspace=@ribbitlive/client",
+    "build": "npm run build:shared && npm run build --workspace=@ribbitlive/server && npm run build --workspace=@ribbitlive/client",
+    "typecheck": "npm run build:shared && npm run typecheck --workspace=@ribbitlive/server && npm run typecheck --workspace=@ribbitlive/client",
+    "test": "npm run build:shared && npm run test --workspace=@ribbitlive/server"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

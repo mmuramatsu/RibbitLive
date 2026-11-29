@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { sanitizeRoomId } from '@ssp/shared';
+import { sanitizeRoomId } from '@ribbitlive/shared';
 import { Lobby } from './components/Lobby';
 import { RoomView } from './components/RoomView';
 

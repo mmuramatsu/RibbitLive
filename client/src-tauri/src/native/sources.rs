@@ -516,7 +516,7 @@ pub fn list_capture_sources_impl(own_pid: u32) -> Result<Vec<CaptureSource>, Str
     monitor_sources.sort_by(|a, b| b.is_primary.cmp(&a.is_primary).then_with(|| a.title.cmp(&b.title)));
     sources.extend(monitor_sources);
 
-    // 2. Visible top-level windows (excluding SSP's own process tree).
+    // 2. Visible top-level windows (excluding Ribbit Live's own process tree).
     let procs = snapshot_processes();
     let own_tree = collect_descendant_pids(own_pid, &procs);
     let mut collector = WindowCollector {
@@ -610,11 +610,11 @@ pub fn resolve_source_target(
             return Err("Could not determine process for the selected window.".to_string());
         }
         if own_tree.contains(&raw_pid) {
-            return Err("Cannot capture SSP's own window.".to_string());
+            return Err("Cannot capture Ribbit Live's own window.".to_string());
         }
         let root_pid = resolve_same_exe_root_pid(raw_pid, &procs);
         if own_tree.contains(&root_pid) {
-            return Err("Cannot capture SSP's own window.".to_string());
+            return Err("Cannot capture Ribbit Live's own window.".to_string());
         }
 
         let app_name = query_process_stem(root_pid, &procs).unwrap_or_else(|| "App".to_string());
@@ -674,7 +674,7 @@ mod tests {
         assert!(!monitors.is_empty(), "expected at least one monitor");
         assert!(
             sources.iter().all(|s| s.pid != Some(own_pid)),
-            "capture sources must never include SSP's own PID"
+            "capture sources must never include Ribbit Live's own PID"
         );
     }
 

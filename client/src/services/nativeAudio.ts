@@ -79,7 +79,7 @@ export function prepareNativeAudioContext(): AudioContext | null {
  * MediaStreamTrack through an AudioWorklet -> MediaStreamAudioDestinationNode.
  *
  * - `targetPid = number`: captures ONLY that app + its child process tree (excludes Discord/other apps).
- * - `targetPid = null`: captures all system audio except SSP itself.
+ * - `targetPid = null`: captures all system audio except Ribbit Live itself.
  */
 export async function startNativeSystemAudio(
   targetPid: number | null = null,

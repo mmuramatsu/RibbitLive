@@ -4,7 +4,7 @@ import type {
   CapturePreset,
   RoomParticipant,
   ServerToClientMessage,
-} from '@ssp/shared';
+} from '@ribbitlive/shared';
 import type { DesktopAudioChoice } from '../services/nativeAudio';
 import {
   isNativeBroadcasterSupported,

@@ -120,7 +120,7 @@ struct HandlerFlags {
 
 const MAX_CONSECUTIVE_FRAME_ERRORS: u32 = 60;
 
-struct SspFrameHandler {
+struct RibbitFrameHandler {
     source: NativeVideoSource,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
@@ -131,7 +131,7 @@ struct SspFrameHandler {
     consecutive_errors: u32,
 }
 
-impl GraphicsCaptureApiHandler for SspFrameHandler {
+impl GraphicsCaptureApiHandler for RibbitFrameHandler {
     type Flags = HandlerFlags;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -270,7 +270,7 @@ impl GraphicsCaptureApiHandler for SspFrameHandler {
 }
 
 pub struct CaptureSession {
-    control: Option<CaptureControl<SspFrameHandler, Box<dyn std::error::Error + Send + Sync>>>,
+    control: Option<CaptureControl<RibbitFrameHandler, Box<dyn std::error::Error + Send + Sync>>>,
     intentional_stop: Arc<AtomicBool>,
 }
 
@@ -348,7 +348,7 @@ impl CaptureSession {
                     ColorFormat::Bgra8,
                     flags,
                 );
-                SspFrameHandler::start_free_threaded(settings)
+                RibbitFrameHandler::start_free_threaded(settings)
                     .map_err(|e| format!("Failed to start monitor capture: {e}"))?
             }
             ResolvedCaptureTarget::Window { hwnd_raw, .. } => {
@@ -363,7 +363,7 @@ impl CaptureSession {
                     ColorFormat::Bgra8,
                     flags,
                 );
-                SspFrameHandler::start_free_threaded(settings)
+                RibbitFrameHandler::start_free_threaded(settings)
                     .map_err(|e| format!("Failed to start window capture: {e}"))?
             }
         };

@@ -3035,6 +3035,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ribbit-live"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "libwebrtc",
+ "png",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "windows",
+ "windows-capture",
+ "windows-core",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3566,23 +3583,6 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
-]
-
-[[package]]
-name = "ssp-desktop"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "libwebrtc",
- "png",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tokio",
- "windows",
- "windows-capture",
- "windows-core",
 ]
 
 [[package]]

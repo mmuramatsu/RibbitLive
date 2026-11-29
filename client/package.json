@@ -1,5 +1,5 @@
 {
-  "name": "@ssp/client",
+  "name": "@ribbitlive/client",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -13,7 +13,7 @@
     "desktop:build": "tauri build"
   },
   "dependencies": {
-    "@ssp/shared": "*",
+    "@ribbitlive/shared": "*",
     "@tauri-apps/api": "^2.12.5",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

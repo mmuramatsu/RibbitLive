@@ -4,12 +4,12 @@ import {
   serializeMessage,
   type ClientToServerMessage,
   type ServerToClientMessage,
-} from '@ssp/shared';
+} from '@ribbitlive/shared';
 
 export type ConnectionState = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
 
-const SIGNALING_URL_STORAGE_KEY = 'ssp:signaling-url';
-const CLIENT_TOKEN_STORAGE_KEY = 'ssp:client-token';
+const SIGNALING_URL_STORAGE_KEY = 'ribbitlive:signaling-url';
+const CLIENT_TOKEN_STORAGE_KEY = 'ribbitlive:client-token';
 
 let cachedClientToken: string | null = null;
 

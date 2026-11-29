@@ -5,7 +5,7 @@ import {
   type BannedParticipant,
   type CapturePreset,
   type RoomParticipant,
-} from '@ssp/shared';
+} from '@ribbitlive/shared';
 import {
   isNativeAudioAvailable,
   listAudioApps,
@@ -24,7 +24,7 @@ import { resolvePublicWebOrigin, type ConnectionState } from '../services/signal
 import type { CaptureSurface, NativeShareRequest } from '../services/webrtcManager';
 import { SourcePicker, type SourcePickerSelection } from './SourcePicker';
 
-const LEGACY_CAPTURE_STORAGE_KEY = 'ssp.useLegacyCapture';
+const LEGACY_CAPTURE_STORAGE_KEY = 'ribbitlive.useLegacyCapture';
 
 interface RoomSidebarProps {
   roomId: string;
@@ -290,7 +290,7 @@ export function RoomSidebar({
           onChange={(e) => void handleAudioSourceChange(e.target.value)}
         >
           <option value="auto">Auto (shared window only, else all)</option>
-          <option value="all">All system audio (except SSP)</option>
+          <option value="all">All system audio (except Ribbit Live)</option>
           <option value="off">Off (video only)</option>
           {selectedPid !== null && !hasSelectedApp && (
             <option value={audioSourceValue}>App (PID {selectedPid})</option>

@@ -1,4 +1,4 @@
-# SSP — Real-Time P2P Screen Sharing Web Application
+# Ribbit Live — Real-Time P2P Screen Sharing Web Application
 
 A browser-based, peer-to-peer (P2P) screen sharing application built around **WebRTC selective mesh networking**. Users join ephemeral virtual rooms, broadcast their screen, application window, or browser tab with optional system/tab audio, and selectively watch active broadcasts on demand.
 
@@ -8,9 +8,9 @@ See [software_requirements_specification.md](./software_requirements_specificati
 
 This repository is organized as an npm workspaces monorepo:
 
-- **`packages/shared`** (`@ssp/shared`) — Shared TypeScript signaling protocol types, wire message parsers/validators (SRS Section 5.2), ICE configuration, and capture presets (`1080p @ 30fps` / `60fps`).
-- **`server`** (`@ssp/server`) — Lightweight Node.js + `ws` signaling server with strictly ephemeral in-memory room state (purged when the last participant leaves), presence synchronization, watch tracking, and automatic teardown notifications on abrupt disconnect.
-- **`client`** (`@ssp/client`) — React + TypeScript + Vite single-page application implementing the Selective P2P Mesh WebRTC engine, live stream stats (`getStats()`), and the 75%/25% stage/sidebar layout.
+- **`packages/shared`** (`@ribbitlive/shared`) — Shared TypeScript signaling protocol types, wire message parsers/validators (SRS Section 5.2), ICE configuration, and capture presets (`1080p @ 30fps` / `60fps`).
+- **`server`** (`@ribbitlive/server`) — Lightweight Node.js + `ws` signaling server with strictly ephemeral in-memory room state (purged when the last participant leaves), presence synchronization, watch tracking, and automatic teardown notifications on abrupt disconnect.
+- **`client`** (`@ribbitlive/client`) — React + TypeScript + Vite single-page application implementing the Selective P2P Mesh WebRTC engine, live stream stats (`getStats()`), and the 75%/25% stage/sidebar layout.
 
 ## Key Features
 
@@ -58,7 +58,7 @@ On Windows, the Tauri v2 desktop app (`client/src-tauri`) replaces WebView2's `g
 - **Google `libwebrtc` Broadcaster (via LiveKit Rust bindings):** Uses Chrome's battle-tested encoders (VP8/VP9/H.264), libyuv SIMD color conversion, GCC congestion control, NACK/FEC, and live bitrate/FPS/resolution controls.
 - **Direct WASAPI → Opus Audio Pipeline (`audio/windows.rs`):** Feeds 48 kHz stereo PCM straight from Windows WASAPI Process Loopback into `NativeAudioSource` (128 kbps stereo Opus, AEC/NS/AGC off) — bypassing Chromium's 5.1/7.1 surround loopback bug and skipping IPC/AudioWorklet latency:
   - **Auto / Per-app audio (`INCLUDE_TARGET_PROCESS_TREE`):** Selecting a window in the picker automatically isolates that exact window's app (e.g. VLC or a game), completely excluding Discord voice calls and other apps.
-  - **All system audio (`EXCLUDE_TARGET_PROCESS_TREE`):** Captures all PC sound except SSP itself (zero echo), with automatic fallback to endpoint loopback + `AUTOCONVERTPCM` on older Windows 10 builds.
+  - **All system audio (`EXCLUDE_TARGET_PROCESS_TREE`):** Captures all PC sound except Ribbit Live itself (zero echo), with automatic fallback to endpoint loopback + `AUTOCONVERTPCM` on older Windows 10 builds.
 - **Live Switching & Legacy Fallback:** Switch screens/windows, quality presets, bitrate, or audio apps mid-share without disconnecting viewers. A **"Use browser capture (legacy)"** toggle (and automatic fallback on native init errors) keeps the `getDisplayMedia()` path available on all platforms.
 
 #### Desktop Prerequisites (Windows)
@@ -91,7 +91,7 @@ Installers are generated in `client/src-tauri/target/release/bundle/`.
 Modern browsers restrict `getDisplayMedia()` to secure contexts (`http://localhost` or `https://`). To test across devices on your LAN:
 
 1. Generate locally trusted certificates with [`mkcert`](https://github.com/FiloSottile/mkcert) for your LAN IP.
-2. Set `TLS_KEY_PATH` and `TLS_CERT_PATH` (see [`.env.example`](./.env.example)), then run `npm run build` and start the server (`npm start --workspace=@ssp/server`) to serve both the SPA and `wss://` signaling over HTTPS.
+2. Set `TLS_KEY_PATH` and `TLS_CERT_PATH` (see [`.env.example`](./.env.example)), then run `npm run build` and start the server (`npm start --workspace=@ribbitlive/server`) to serve both the SPA and `wss://` signaling over HTTPS.
 
 ## License
 

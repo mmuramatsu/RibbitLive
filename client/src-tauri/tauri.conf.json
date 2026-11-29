@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SSP",
+  "productName": "Ribbit Live",
   "version": "0.1.0",
-  "identifier": "com.ssp.desktop",
+  "identifier": "com.ribbitlive.desktop",
   "build": {
     "devUrl": "http://localhost:5173",
     "frontendDist": "../dist",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "SSP — P2P Screen Sharing",
+        "title": "Ribbit Live — P2P Screen Sharing",
         "width": 1400,
         "height": 900,
         "minWidth": 960,

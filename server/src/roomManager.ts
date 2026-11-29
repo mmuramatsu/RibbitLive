@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { BannedParticipant, RoomParticipant } from '@ssp/shared';
+import type { BannedParticipant, RoomParticipant } from '@ribbitlive/shared';
 
 export interface ParticipantRecord {
   id: string;

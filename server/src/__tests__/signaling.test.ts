@@ -8,7 +8,7 @@ import {
   serializeMessage,
   type ClientToServerMessage,
   type ServerToClientMessage,
-} from '@ssp/shared';
+} from '@ribbitlive/shared';
 import { RoomManager } from '../roomManager.js';
 import { createSignalingServer, type SignalingServerInstance } from '../signalingServer.js';
 
