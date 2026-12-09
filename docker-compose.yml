@@ -1,0 +1,14 @@
+services:
+  ribbitlive:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ribbitlive-server
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+    ports:
+      # Bound to localhost so host Caddy (or Nginx) handles TLS & reverse proxying
+      - "127.0.0.1:3001:3001"

@@ -104,6 +104,14 @@ To publish a new release via [`.github/workflows/release.yml`](./.github/workflo
    ```
 3. Review the generated **Draft** release on GitHub Releases and click **Publish release** to make it live to auto-updaters.
 
+### Docker Deployment (Signaling Server + Web Client)
+
+A multi-stage [`Dockerfile`](./Dockerfile) and [`docker-compose.yml`](./docker-compose.yml) are included to run the signaling server and built web client in an isolated container bound to `127.0.0.1:3001` (ready for a reverse proxy like Caddy or Nginx):
+
+```bash
+docker compose up -d --build
+```
+
 ### LAN Testing Over HTTPS (SRS NFR-2.1)
 
 Modern browsers restrict `getDisplayMedia()` to secure contexts (`http://localhost` or `https://`). To test across devices on your LAN:
