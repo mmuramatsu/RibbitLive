@@ -11,6 +11,7 @@ COPY client/package.json client/
 RUN npm ci
 
 # Copy source (client/src-tauri is excluded via .dockerignore)
+COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY server server
 COPY client client
