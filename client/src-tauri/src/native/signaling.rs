@@ -140,7 +140,7 @@ pub struct NativeIceCandidateDto {
     pub candidate: String,
     #[serde(default)]
     pub sdp_mid: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "sdpMLineIndex", alias = "sdpMlineIndex")]
     pub sdp_mline_index: Option<i32>,
 }
 
@@ -314,13 +314,14 @@ mod tests {
             viewer_id: "viewer-1".to_string(),
             candidate: NativeIceCandidateDto {
                 candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 54321 typ host".to_string(),
-                sdp_mid: Some("0".to_string()),
-                sdp_mline_index: Some(0),
+                sdp_mid: Some("1".to_string()),
+                sdp_mline_index: Some(1),
             },
         };
         let json = serde_json::to_string(&ev).expect("serialize");
         assert!(json.contains("\"kind\":\"iceCandidate\""));
         assert!(json.contains("\"viewerId\":\"viewer-1\""));
+        assert!(json.contains("\"sdpMLineIndex\":1"));
         let decoded: NativeSignalEvent = serde_json::from_str(&json).expect("deserialize");
         match decoded {
             NativeSignalEvent::IceCandidate {
@@ -328,8 +329,8 @@ mod tests {
                 candidate,
             } => {
                 assert_eq!(viewer_id, "viewer-1");
-                assert_eq!(candidate.sdp_mid.as_deref(), Some("0"));
-                assert_eq!(candidate.sdp_mline_index, Some(0));
+                assert_eq!(candidate.sdp_mid.as_deref(), Some("1"));
+                assert_eq!(candidate.sdp_mline_index, Some(1));
             }
             _ => panic!("unexpected variant"),
         }
