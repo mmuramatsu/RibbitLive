@@ -43,9 +43,7 @@ services:
       - --min-port=${TURN_MIN_PORT:-49152}
       - --max-port=${TURN_MAX_PORT:-49352}
       - --fingerprint
-      - --no-cli
       - --no-tls
-      - --no-dtls
       - --no-multicast-peers
       - --denied-peer-ip=0.0.0.0-0.255.255.255
       - --denied-peer-ip=10.0.0.0-10.255.255.255
