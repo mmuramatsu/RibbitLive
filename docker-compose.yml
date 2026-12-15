@@ -36,6 +36,8 @@ services:
       - -n
       - --log-file=stdout
       - --listening-port=${TURN_PORT:-3478}
+      - --listening-ip=${TURN_LISTEN_IP:-${TURN_EXTERNAL_IP:?Set TURN_EXTERNAL_IP in .env (VPS public IPv4)}}
+      - --relay-ip=${TURN_RELAY_IP:-${TURN_EXTERNAL_IP:?Set TURN_EXTERNAL_IP in .env (VPS public IPv4)}}
       - --realm=${TURN_HOST:?Set TURN_HOST in .env (e.g. turn.example.com)}
       - --external-ip=${TURN_EXTERNAL_IP:?Set TURN_EXTERNAL_IP in .env (VPS public IPv4)}
       - --use-auth-secret
