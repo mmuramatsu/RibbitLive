@@ -1,3 +1,5 @@
+import type { IceServerConfig } from './config.js';
+
 export interface RoomParticipant {
   id: string;
   name: string;
@@ -45,6 +47,7 @@ export interface RoomStatePayload {
   ownerId?: string | null;
   users: RoomParticipant[];
   bannedUsers?: BannedParticipant[];
+  iceServers?: IceServerConfig[];
 }
 
 export interface ShareStatusPayload {

@@ -3,6 +3,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import { createServer as createHttpsServer } from 'node:https';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createIceServerProvider } from './iceConfig.js';
 import { createSignalingServer } from './signalingServer.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -25,7 +26,9 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const clientDistDir = resolve(__dirname, '../../client/dist');
 const hasClientDist = existsSync(join(clientDistDir, 'index.html'));
 
-function createRequestHandler(getHealth: () => { rooms: number; participants: number }) {
+function createRequestHandler(
+  getHealth: () => { rooms: number; participants: number; turnEnabled: boolean },
+) {
   return (req: IncomingMessage, res: ServerResponse): void => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
 
@@ -56,7 +59,8 @@ function createRequestHandler(getHealth: () => { rooms: number; participants: nu
   };
 }
 
-let getStats = () => ({ rooms: 0, participants: 0 });
+const iceProvider = createIceServerProvider(process.env);
+let getStats = () => ({ rooms: 0, participants: 0, turnEnabled: iceProvider.turnEnabled });
 const requestHandler = createRequestHandler(() => getStats());
 
 const useTls = Boolean(TLS_KEY_PATH && TLS_CERT_PATH);
@@ -70,14 +74,25 @@ const server = useTls
     )
   : createHttpServer(requestHandler);
 
-const signaling = createSignalingServer({ server, path: '/ws' });
-getStats = () => signaling.roomManager.getStats();
+const signaling = createSignalingServer({
+  server,
+  path: '/ws',
+  getIceServers: (clientId) => iceProvider.getIceServers(clientId),
+});
+getStats = () => ({ ...signaling.roomManager.getStats(), turnEnabled: iceProvider.turnEnabled });
 
 server.listen(PORT, HOST, () => {
   const proto = useTls ? 'https' : 'http';
   const wsProto = useTls ? 'wss' : 'ws';
   console.log(`[Ribbit Live Signaling] Listening on ${proto}://${HOST}:${PORT}`);
   console.log(`[Ribbit Live Signaling] WebSocket endpoint: ${wsProto}://${HOST}:${PORT}/ws`);
+  if (iceProvider.turnEnabled) {
+    console.log(
+      `[Ribbit Live Signaling] TURN relay enabled (${iceProvider.turnMode}): ${iceProvider.turnUrls.join(', ')}`,
+    );
+  } else {
+    console.log('[Ribbit Live Signaling] TURN relay not configured (STUN-only P2P)');
+  }
   if (hasClientDist) {
     console.log(`[Ribbit Live Signaling] Serving static client from ${clientDistDir}`);
   }

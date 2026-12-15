@@ -8,6 +8,7 @@ import {
   sanitizeUserName,
   serializeMessage,
   type ClientToServerMessage,
+  type IceServerConfig,
   type ServerToClientMessage,
 } from '@ribbitlive/shared';
 import {
@@ -28,6 +29,7 @@ export interface SignalingServerOptions {
   server: HttpServer | HttpsServer;
   path?: string;
   heartbeatIntervalMs?: number;
+  getIceServers?: (clientId: string) => IceServerConfig[];
 }
 
 export interface SignalingServerInstance {
@@ -55,7 +57,7 @@ function extractClientIp(req?: IncomingMessage): string | null {
 export function createSignalingServer(
   options: SignalingServerOptions,
 ): SignalingServerInstance {
-  const { server, path = '/ws', heartbeatIntervalMs = 15_000 } = options;
+  const { server, path = '/ws', heartbeatIntervalMs = 15_000, getIceServers } = options;
   const roomManager = new RoomManager();
   const sockets = new Map<string, TrackedSocket>();
 
@@ -88,7 +90,8 @@ export function createSignalingServer(
 
   /**
    * Broadcasts `room-state` to all members in the room, including `bannedUsers`
-   * ONLY for the room owner so non-owners never see moderation lists.
+   * ONLY for the room owner so non-owners never see moderation lists, and
+   * fresh `iceServers` (STUN + dynamic TURN credentials) for the joining client.
    */
   function broadcastRoomState(
     snapshot: RoomSnapshot,
@@ -96,14 +99,18 @@ export function createSignalingServer(
   ): void {
     for (const memberId of roomManager.getRoomMemberIds(snapshot.roomId)) {
       const isOwner = snapshot.ownerId === memberId;
+      const isJoiningClient = memberId === includeSelfIdFor;
+      const iceServers =
+        isJoiningClient && getIceServers ? getIceServers(memberId) : undefined;
       sendTo(memberId, {
         type: 'room-state',
         payload: {
           roomId: snapshot.roomId,
-          ...(memberId === includeSelfIdFor ? { selfId: memberId } : {}),
+          ...(isJoiningClient ? { selfId: memberId } : {}),
           ownerId: snapshot.ownerId,
           users: snapshot.users,
           ...(isOwner ? { bannedUsers: snapshot.bannedUsers } : {}),
+          ...(iceServers && iceServers.length > 0 ? { iceServers } : {}),
         },
       });
     }

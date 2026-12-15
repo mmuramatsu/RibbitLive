@@ -156,6 +156,9 @@ export function useRoomSession(
 
         switch (message.type) {
           case 'room-state': {
+            if (message.payload.iceServers && message.payload.iceServers.length > 0) {
+              webrtc.setIceServers(message.payload.iceServers);
+            }
             if (!hasJoinedRef.current) {
               hasJoinedRef.current = true;
               setHasJoined(true);

@@ -5,6 +5,7 @@ import {
   type CapturePreset,
   type ClientToServerMessage,
   type IceCandidatePayload,
+  type IceServerConfig,
   type PeerRole,
   type SessionDescriptionPayload,
 } from '@ribbitlive/shared';
@@ -166,7 +167,7 @@ function enhanceOpusSdp(sdp: string): string {
  */
 export class WebRTCManager {
   private readonly callbacks: WebRTCManagerCallbacks;
-  private readonly iceServers: RTCIceServer[];
+  private iceServers: RTCIceServer[];
   private selfId = '';
 
   // Broadcaster state (WebView2 / Browser path)
@@ -205,6 +206,42 @@ export class WebRTCManager {
 
   setSelfId(id: string): void {
     this.selfId = id;
+  }
+
+  setIceServers(servers: IceServerConfig[]): void {
+    if (!Array.isArray(servers) || servers.length === 0) {
+      return;
+    }
+    const next: RTCIceServer[] = servers
+      .filter((s) => (Array.isArray(s.urls) ? s.urls.length > 0 : Boolean(s.urls)))
+      .map((s) => ({
+        urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
+        ...(s.username ? { username: s.username } : {}),
+        ...(typeof s.credential === 'string' ? { credential: s.credential } : {}),
+      }));
+    if (next.length === 0) {
+      return;
+    }
+
+    const turnUrl = import.meta.env.VITE_TURN_URL;
+    if (turnUrl) {
+      const alreadyHasTurn = next.some((s) =>
+        (Array.isArray(s.urls) ? s.urls : [s.urls]).some((u) => u === turnUrl),
+      );
+      if (!alreadyHasTurn) {
+        next.push({
+          urls: turnUrl,
+          ...(import.meta.env.VITE_TURN_USERNAME
+            ? { username: import.meta.env.VITE_TURN_USERNAME }
+            : {}),
+          ...(import.meta.env.VITE_TURN_CREDENTIAL
+            ? { credential: import.meta.env.VITE_TURN_CREDENTIAL }
+            : {}),
+        });
+      }
+    }
+
+    this.iceServers = next;
   }
 
   isSharing(): boolean {

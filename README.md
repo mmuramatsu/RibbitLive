@@ -104,13 +104,21 @@ To publish a new release via [`.github/workflows/release.yml`](./.github/workflo
    ```
 3. Review the generated **Draft** release on GitHub Releases and click **Publish release** to make it live to auto-updaters.
 
-### Docker Deployment (Signaling Server + Web Client)
+### Docker Deployment (Signaling Server + Web Client + Optional TURN)
 
 A multi-stage [`Dockerfile`](./Dockerfile) and [`docker-compose.yml`](./docker-compose.yml) are included to run the signaling server and built web client in an isolated container bound to `127.0.0.1:3001` (ready for a reverse proxy like Caddy or Nginx):
 
 ```bash
 docker compose up -d --build
 ```
+
+To also run the bundled **`coturn` TURN relay** (recommended for internet deployments where peers may be behind Double NAT or ISP CGNAT), create a `.env` file with `TURN_HOST`, `TURN_EXTERNAL_IP`, and `TURN_SECRET` (see [`.env.example`](./.env.example)), ensure ports `3478/udp`, `3478/tcp`, and `49152-49352/udp` are open, and start with the `turn` profile:
+
+```bash
+docker compose --profile turn up -d --build
+```
+
+The signaling server generates short-lived HMAC-SHA1 TURN credentials automatically for each peer when joining a room, so the shared secret never leaves the server.
 
 ### LAN Testing Over HTTPS (SRS NFR-2.1)
 

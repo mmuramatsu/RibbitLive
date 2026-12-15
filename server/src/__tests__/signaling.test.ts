@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -9,6 +10,7 @@ import {
   type ClientToServerMessage,
   type ServerToClientMessage,
 } from '@ribbitlive/shared';
+import { createIceServerProvider } from '../iceConfig.js';
 import { RoomManager } from '../roomManager.js';
 import { createSignalingServer, type SignalingServerInstance } from '../signalingServer.js';
 
@@ -416,6 +418,74 @@ describe('SignalingServer end-to-end flows', () => {
         bannedRetryToken.close(),
         bannedRetryIp.close(),
       ]);
+    }
+  });
+});
+
+describe('IceServerProvider & dynamic TURN delivery', () => {
+  it('generates valid coturn HMAC-SHA1 credentials when TURN_HOST and TURN_SECRET are configured', () => {
+    const provider = createIceServerProvider({
+      TURN_HOST: 'turn.example.com',
+      TURN_PORT: '3478',
+      TURN_SECRET: 'super-secret-key',
+      TURN_TTL_SECONDS: '3600',
+    });
+
+    assert.equal(provider.turnEnabled, true);
+    assert.equal(provider.turnMode, 'hmac');
+    assert.deepEqual(provider.turnUrls, [
+      'turn:turn.example.com:3478?transport=udp',
+      'turn:turn.example.com:3478?transport=tcp',
+    ]);
+
+    const servers = provider.getIceServers('client-123', 1_700_000_000);
+    const turnEntry = servers.find((s) => Array.isArray(s.urls) && s.urls[0]?.startsWith('turn:'));
+    assert.ok(turnEntry, 'Expected TURN server entry');
+    assert.equal(turnEntry.username, '1700003600:client-123');
+    const expectedCred = createHmac('sha1', 'super-secret-key')
+      .update('1700003600:client-123')
+      .digest('base64');
+    assert.equal(turnEntry.credential, expectedCred);
+    assert.equal(servers[0]?.urls, 'stun:turn.example.com:3478');
+  });
+
+  it('delivers dynamic iceServers in room-state only to the joining peer', async () => {
+    const httpServer = createServer();
+    const provider = createIceServerProvider({
+      TURN_HOST: 'turn.example.com',
+      TURN_SECRET: 'test-secret',
+    });
+    const signaling = createSignalingServer({
+      server: httpServer,
+      path: '/ws',
+      getIceServers: (id) => provider.getIceServers(id),
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+    const addr = httpServer.address() as AddressInfo;
+    const url = `ws://127.0.0.1:${addr.port}/ws`;
+
+    const peerA = await TestPeer.connect(url);
+    const peerB = await TestPeer.connect(url);
+
+    try {
+      peerA.send({ type: 'join-room', payload: { roomId: 'turn-room', userName: 'Alice' } });
+      const stateA1 = await peerA.nextMessage('room-state');
+      assert.ok(stateA1.payload.iceServers && stateA1.payload.iceServers.length >= 2);
+      const turnA = stateA1.payload.iceServers.find((s) => typeof s.credential === 'string');
+      assert.ok(turnA?.username?.includes(':'));
+
+      peerB.send({ type: 'join-room', payload: { roomId: 'turn-room', userName: 'Bob' } });
+      const [stateB1, stateA2] = await Promise.all([
+        peerB.nextMessage('room-state'),
+        peerA.nextMessage('room-state'),
+      ]);
+
+      assert.ok(stateB1.payload.iceServers && stateB1.payload.iceServers.length >= 2);
+      assert.equal(stateA2.payload.iceServers, undefined);
+    } finally {
+      await Promise.all([peerA.close(), peerB.close()]);
+      await signaling.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   });
 });
