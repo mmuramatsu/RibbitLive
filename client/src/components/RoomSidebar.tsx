@@ -22,6 +22,7 @@ import {
 } from '../services/nativeBroadcaster';
 import { resolvePublicWebOrigin, type ConnectionState } from '../services/signalingClient';
 import type { CaptureSurface, NativeShareRequest } from '../services/webrtcManager';
+import { DesktopDownloadButton } from './DesktopDownloadButton';
 import { SourcePicker, type SourcePickerSelection } from './SourcePicker';
 
 const LEGACY_CAPTURE_STORAGE_KEY = 'ribbitlive.useLegacyCapture';
@@ -349,14 +350,17 @@ export function RoomSidebar({
                 {roomId}
               </h2>
             </div>
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs"
-              onClick={onLeaveRoom}
-              title="Leave room"
-            >
-              Leave
-            </button>
+            <div className="sidebar-header-actions">
+              <DesktopDownloadButton variant="sidebar" />
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={onLeaveRoom}
+                title="Leave room"
+              >
+                Leave
+              </button>
+            </div>
           </div>
 
           <button

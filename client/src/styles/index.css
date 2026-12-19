@@ -135,6 +135,7 @@ body,
 /* Lobby */
 
 .lobby-shell {
+  position: relative;
   min-height: 100%;
   display: grid;
   place-items: center;
@@ -145,6 +146,73 @@ body,
     rgba(2, 118, 99, 0.08) 28%,
     var(--bg-base) 65%
   );
+}
+
+.desktop-download-btn {
+  position: absolute;
+  top: 1.25rem;
+  right: 1.5rem;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.85rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.desktop-download-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+}
+
+.desktop-download-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(20, 206, 105, 0.25);
+}
+
+.desktop-download-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.desktop-download-tag {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--live-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+}
+
+.desktop-download-compact {
+  text-decoration: none;
+  gap: 0.3rem;
+}
+
+.desktop-download-compact:hover {
+  color: var(--text-primary);
+}
+
+@media (max-width: 720px), (max-height: 680px) {
+  .lobby-shell {
+    padding-top: 4.5rem;
+  }
+
+  .desktop-download-btn {
+    top: 1rem;
+    right: 1rem;
+  }
 }
 
 .lobby-card {
@@ -545,6 +613,13 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+}
+
+.sidebar-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
 }
 
 .room-title-row {

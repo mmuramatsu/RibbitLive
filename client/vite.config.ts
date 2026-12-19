@@ -30,6 +30,16 @@ export default defineConfig({
         changeOrigin: true,
         secure: false,
       },
+      '/download': {
+        target: signalingTarget,
+        changeOrigin: true,
+        secure: false,
+      },
+      '/api': {
+        target: signalingTarget,
+        changeOrigin: true,
+        secure: false,
+      },
     },
   },
 });

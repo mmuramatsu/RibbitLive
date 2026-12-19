@@ -18,6 +18,10 @@ services:
       TURN_USERNAME: ${TURN_USERNAME:-}
       TURN_CREDENTIAL: ${TURN_CREDENTIAL:-}
       STUN_URLS: ${STUN_URLS:-}
+      # Optional desktop download redirect overrides (defaults to GitHub Releases latest.json)
+      DESKTOP_RELEASE_MANIFEST_URL: ${DESKTOP_RELEASE_MANIFEST_URL:-}
+      DESKTOP_RELEASE_FALLBACK_URL: ${DESKTOP_RELEASE_FALLBACK_URL:-}
+      DESKTOP_RELEASE_CACHE_TTL_MS: ${DESKTOP_RELEASE_CACHE_TTL_MS:-}
     ports:
       # Bound to localhost so host Caddy (or Nginx) handles TLS & reverse proxying
       - "127.0.0.1:3001:3001"

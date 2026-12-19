@@ -3,6 +3,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import { createServer as createHttpsServer } from 'node:https';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createDesktopReleaseResolver, handleDesktopReleaseRequest } from './desktopRelease.js';
 import { createIceServerProvider } from './iceConfig.js';
 import { createSignalingServer } from './signalingServer.js';
 
@@ -26,16 +27,22 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const clientDistDir = resolve(__dirname, '../../client/dist');
 const hasClientDist = existsSync(join(clientDistDir, 'index.html'));
 
+const desktopReleaseResolver = createDesktopReleaseResolver(process.env);
+
 function createRequestHandler(
   getHealth: () => { rooms: number; participants: number; turnEnabled: boolean },
 ) {
-  return (req: IncomingMessage, res: ServerResponse): void => {
+  const handleAsync = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
 
     if (reqUrl.pathname === '/health') {
       const stats = getHealth();
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ status: 'ok', ...stats }));
+      return;
+    }
+
+    if (await handleDesktopReleaseRequest(req, res, reqUrl.pathname, desktopReleaseResolver)) {
       return;
     }
 
@@ -56,6 +63,16 @@ function createRequestHandler(
 
     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: 'Not found' }));
+  };
+
+  return (req: IncomingMessage, res: ServerResponse): void => {
+    void handleAsync(req, res).catch((err) => {
+      console.error('[Ribbit Live Signaling] Unexpected HTTP error:', err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      }
+      res.end(JSON.stringify({ error: 'Internal server error' }));
+    });
   };
 }
 

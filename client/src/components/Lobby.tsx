@@ -7,6 +7,7 @@ import {
   saveSignalingUrl,
 } from '../services/signalingClient';
 import { checkForAppUpdate, getDesktopAppVersion } from '../services/updater';
+import { DesktopDownloadButton } from './DesktopDownloadButton';
 import { UpdatePrompt } from './UpdatePrompt';
 
 interface LobbyProps {
@@ -91,6 +92,7 @@ export function Lobby({
 
   return (
     <main className="lobby-shell">
+      <DesktopDownloadButton variant="lobby" />
       <section className="lobby-card">
         <div className="lobby-brand">
           <img
