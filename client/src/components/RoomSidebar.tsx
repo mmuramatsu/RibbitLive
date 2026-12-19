@@ -23,6 +23,7 @@ import {
 import { resolvePublicWebOrigin, type ConnectionState } from '../services/signalingClient';
 import type { CaptureSurface, NativeShareRequest } from '../services/webrtcManager';
 import { DesktopDownloadButton } from './DesktopDownloadButton';
+import { ParticipantModerationMenu } from './ParticipantModerationMenu';
 import { SourcePicker, type SourcePickerSelection } from './SourcePicker';
 
 const LEGACY_CAPTURE_STORAGE_KEY = 'ribbitlive.useLegacyCapture';
@@ -152,6 +153,8 @@ export function RoomSidebar({
   const [audioApps, setAudioApps] = useState<AudioAppInfo[]>([]);
   const [isRefreshingApps, setIsRefreshingApps] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [openMenuUserId, setOpenMenuUserId] = useState<string | null>(null);
+  const closeModerationMenu = useCallback(() => setOpenMenuUserId(null), []);
   const isDesktop = isNativeAudioAvailable();
   const useNativeMode = nativeBroadcasterAvailable && !useLegacyCapture;
 
@@ -624,24 +627,18 @@ export function RoomSidebar({
                     )}
 
                     {isOwner && !isSelf && (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-xs"
-                          onClick={() => onKickUser(participant.id)}
-                          title={`Kick ${participant.name} from the room`}
-                        >
-                          Kick
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger-outline btn-xs"
-                          onClick={() => onBanUser(participant.id)}
-                          title={`Ban ${participant.name} from rejoining this room`}
-                        >
-                          Ban
-                        </button>
-                      </>
+                      <ParticipantModerationMenu
+                        participantName={participant.name}
+                        isOpen={openMenuUserId === participant.id}
+                        onToggle={() =>
+                          setOpenMenuUserId((cur) =>
+                            cur === participant.id ? null : participant.id,
+                          )
+                        }
+                        onClose={closeModerationMenu}
+                        onKick={() => onKickUser(participant.id)}
+                        onBan={() => onBanUser(participant.id)}
+                      />
                     )}
                   </div>
                 </li>

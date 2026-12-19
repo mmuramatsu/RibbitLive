@@ -841,6 +841,84 @@ body,
   flex-shrink: 0;
 }
 
+.kebab-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--text-secondary);
+  border-radius: var(--radius-sm);
+}
+
+.kebab-btn:hover,
+.kebab-btn.is-open {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.kebab-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(20, 206, 105, 0.22);
+}
+
+.kebab-menu {
+  z-index: 70;
+  min-width: 136px;
+  padding: 0.3rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  animation: kebabFadeIn 0.1s ease-out;
+}
+
+@keyframes kebabFadeIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.kebab-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.45rem 0.65rem;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.kebab-menu-item:hover,
+.kebab-menu-item:focus-visible {
+  outline: none;
+  background: var(--bg-hover);
+}
+
+.kebab-menu-item-danger {
+  color: #fca5a5;
+}
+
+.kebab-menu-item-danger:hover,
+.kebab-menu-item-danger:focus-visible {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+}
+
 .owner-badge {
   display: inline-flex;
   align-items: center;
