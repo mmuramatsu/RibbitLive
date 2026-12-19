@@ -1,6 +1,6 @@
 [package]
 name = "ribbit-live"
-version = "0.1.1"
+version = "0.1.2"
 description = "Ribbit Live — Real-Time P2P Screen Sharing"
 edition = "2021"
 
