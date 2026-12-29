@@ -320,6 +320,7 @@ export function RoomSidebar({
     const height = primaryViewer?.height || broadcastStats.captureHeight;
     const fps = primaryViewer ? Math.round(primaryViewer.fps) : Math.round(broadcastStats.captureFps);
     const enc = broadcastStats.encoderImplementation;
+    const isStandby = broadcastStats.viewerCount === 0;
 
     return (
       <div className="native-stats-box" title="Native Rust capture & WebRTC encoder stats">
@@ -330,7 +331,7 @@ export function RoomSidebar({
         )}
         <div className="native-stats-metrics">
           {width > 0 && height > 0 ? `${width}×${height}` : 'Capturing'}
-          {` · ${fps} fps`}
+          {isStandby ? ' · Standby' : ` · ${fps} fps`}
           {broadcastStats.totalBitrateKbps > 0
             ? ` · ${formatBitrateKbps(broadcastStats.totalBitrateKbps)}`
             : ''}

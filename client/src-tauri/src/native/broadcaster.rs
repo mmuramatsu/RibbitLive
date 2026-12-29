@@ -693,6 +693,7 @@ impl NativeBroadcaster {
             limits.clone(),
             metrics.clone(),
             Arc::clone(&last_frame),
+            Arc::clone(&viewer_count_atomic),
             on_closed,
         ) {
             Ok(cap) => cap,
@@ -837,6 +838,7 @@ impl NativeBroadcaster {
             session.limits.clone(),
             session.metrics.clone(),
             Arc::clone(&session.last_frame),
+            Arc::clone(&session.viewer_count_atomic),
             on_closed,
         )?;
 

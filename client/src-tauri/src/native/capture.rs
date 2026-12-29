@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -114,20 +114,25 @@ struct HandlerFlags {
     limits: CaptureLimits,
     metrics: CaptureMetrics,
     last_frame: Arc<Mutex<Option<VideoFrame<I420Buffer>>>>,
+    active_video_viewers: Arc<AtomicUsize>,
     intentional_stop: Arc<AtomicBool>,
     on_closed: OnClosedCallback,
 }
 
 const MAX_CONSECUTIVE_FRAME_ERRORS: u32 = 60;
+const IDLE_FRAME_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 struct RibbitFrameHandler {
     source: NativeVideoSource,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
     last_frame: Arc<Mutex<Option<VideoFrame<I420Buffer>>>>,
+    active_video_viewers: Arc<AtomicUsize>,
     intentional_stop: Arc<AtomicBool>,
     on_closed: OnClosedCallback,
     last_sent: Option<Instant>,
+    last_idle_refresh: Option<Instant>,
+    primed_source: bool,
     consecutive_errors: u32,
 }
 
@@ -141,9 +146,12 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
             limits: ctx.flags.limits,
             metrics: ctx.flags.metrics,
             last_frame: ctx.flags.last_frame,
+            active_video_viewers: ctx.flags.active_video_viewers,
             intentional_stop: ctx.flags.intentional_stop,
             on_closed: ctx.flags.on_closed,
             last_sent: None,
+            last_idle_refresh: None,
+            primed_source: false,
             consecutive_errors: 0,
         })
     }
@@ -157,17 +165,39 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
             return Ok(());
         }
 
-        let target_fps = self.limits.max_fps.load(Ordering::Relaxed).clamp(1, 120);
-        // Apply a slight 10% tolerance so a 60 Hz monitor (~16.67 ms) never drops every
-        // other frame due to minor timer jitter.
-        let min_interval = Duration::from_micros((900_000 / u64::from(target_fps)).max(1));
         let now = Instant::now();
-        if let Some(prev) = self.last_sent {
-            if now.duration_since(prev) < min_interval {
-                return Ok(());
+        let has_active_viewers = self.active_video_viewers.load(Ordering::Relaxed) > 0;
+        let is_idle_refresh = if has_active_viewers {
+            let target_fps = self.limits.max_fps.load(Ordering::Relaxed).clamp(1, 120);
+            // Apply a slight 10% tolerance so a 60 Hz monitor (~16.67 ms) never drops every
+            // other frame due to minor timer jitter.
+            let min_interval = Duration::from_micros((900_000 / u64::from(target_fps)).max(1));
+            if let Some(prev) = self.last_sent {
+                if now.duration_since(prev) < min_interval {
+                    return Ok(());
+                }
             }
-        }
-        self.last_sent = Some(now);
+            self.last_sent = Some(now);
+            false
+        } else if !self.primed_source {
+            // Capture one initial frame even at 0 viewers so `NativeVideoSource::capture_frame()`
+            // runs once (terminating libwebrtc's 10 fps black raw_keepalive_task) and seeds
+            // `last_frame` + dimensions for the UI and first joining viewer.
+            self.last_idle_refresh = Some(now);
+            false
+        } else {
+            // Zero active viewers: skip GPU readback & YUV conversion except a 1 fps standby
+            // refresh of `last_frame` so newly joining viewers see an up-to-date frame immediately.
+            if let Some(prev_idle) = self.last_idle_refresh {
+                if now.duration_since(prev_idle) < IDLE_FRAME_REFRESH_INTERVAL {
+                    return Ok(());
+                }
+            }
+            self.last_idle_refresh = Some(now);
+            // Do not touch `last_sent` while idle so the first frame after a viewer joins is
+            // never throttled by the FPS pacer.
+            true
+        };
 
         let w = frame.width();
         let h = frame.height();
@@ -239,7 +269,10 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
             frame_metadata: None,
             buffer: final_buf,
         };
-        self.source.capture_frame(&vf);
+        if !is_idle_refresh || !self.primed_source {
+            self.source.capture_frame(&vf);
+            self.primed_source = true;
+        }
 
         if let Ok(mut cached) = self.last_frame.lock() {
             *cached = Some(vf);
@@ -315,6 +348,7 @@ impl CaptureSession {
         limits: CaptureLimits,
         metrics: CaptureMetrics,
         last_frame: Arc<Mutex<Option<VideoFrame<I420Buffer>>>>,
+        active_video_viewers: Arc<AtomicUsize>,
         on_closed: OnClosedCallback,
     ) -> Result<Self, String> {
         ensure_process_winrt_mta();
@@ -331,6 +365,7 @@ impl CaptureSession {
             limits,
             metrics,
             last_frame,
+            active_video_viewers,
             intentional_stop: Arc::clone(&intentional_stop),
             on_closed,
         };
