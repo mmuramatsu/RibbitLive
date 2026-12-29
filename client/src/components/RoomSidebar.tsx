@@ -322,23 +322,48 @@ export function RoomSidebar({
     const enc = broadcastStats.encoderImplementation;
     const isStandby = broadcastStats.viewerCount === 0;
 
+    const activeEncoders = broadcastStats.viewers.filter(
+      (v) => v.state === 'connected' && v.encoderImplementation.length > 0,
+    );
+    const hwViewers = activeEncoders.filter((v) => v.isHardwareEncoder);
+    const swViewers = activeEncoders.filter((v) => !v.isHardwareEncoder);
+    const hasMixedHwSw = hwViewers.length > 0 && swViewers.length > 0;
+    const cpuLimitedSw = swViewers.filter((v) => v.qualityLimitation === 'cpu');
+
+    const encoderBadge = enc
+      ? ` · ${enc}${hasMixedHwSw ? ' (HW+SW)' : broadcastStats.isHardwareEncoder ? ' (HW)' : ''}`
+      : '';
+
     return (
-      <div className="native-stats-box" title="Native Rust capture & WebRTC encoder stats">
-        {activeSourceTitle && (
-          <div className="native-source-line" title={activeSourceTitle}>
-            Source: <strong>{activeSourceTitle}</strong>
+      <>
+        <div className="native-stats-box" title="Native Rust capture & WebRTC encoder stats">
+          {activeSourceTitle && (
+            <div className="native-source-line" title={activeSourceTitle}>
+              Source: <strong>{activeSourceTitle}</strong>
+            </div>
+          )}
+          <div className="native-stats-metrics">
+            {width > 0 && height > 0 ? `${width}×${height}` : 'Capturing'}
+            {isStandby ? ' · Standby' : ` · ${fps} fps`}
+            {broadcastStats.totalBitrateKbps > 0
+              ? ` · ${formatBitrateKbps(broadcastStats.totalBitrateKbps)}`
+              : ''}
+            {encoderBadge}
+            {primaryViewer?.rttMs != null ? ` · ${primaryViewer.rttMs} ms` : ''}
           </div>
-        )}
-        <div className="native-stats-metrics">
-          {width > 0 && height > 0 ? `${width}×${height}` : 'Capturing'}
-          {isStandby ? ' · Standby' : ` · ${fps} fps`}
-          {broadcastStats.totalBitrateKbps > 0
-            ? ` · ${formatBitrateKbps(broadcastStats.totalBitrateKbps)}`
-            : ''}
-          {enc ? ` · ${enc}${broadcastStats.isHardwareEncoder ? ' (HW)' : ''}` : ''}
-          {primaryViewer?.rttMs != null ? ` · ${primaryViewer.rttMs} ms` : ''}
         </div>
-      </div>
+        {hasMixedHwSw ? (
+          <p className="mesh-warning">
+            GPU encode session limit reached: {swViewers.length} of {activeEncoders.length}{' '}
+            viewers fell back to software encoding. Lowering FPS or resolution reduces CPU usage.
+          </p>
+        ) : cpuLimitedSw.length > 0 ? (
+          <p className="mesh-warning">
+            CPU-limited software encoding ({cpuLimitedSw[0]?.encoderImplementation || 'SW'}).
+            Consider switching to 30 fps or 1080p.
+          </p>
+        ) : null}
+      </>
     );
   };
 

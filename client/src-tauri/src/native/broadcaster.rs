@@ -312,19 +312,11 @@ fn degradation_for_hint(content_hint: &str) -> DegradationPreference {
     }
 }
 
-fn select_preferred_video_codecs(
-    factory: &PeerConnectionFactory,
+fn resolve_preferred_video_mime(
     requested_codec: Option<&str>,
-    max_fps: u32,
-    content_hint: &str,
-) -> Vec<RtpCodecCapability> {
-    let caps = factory.get_rtp_sender_capabilities(MediaType::Video);
-    if caps.codecs.is_empty() {
-        return Vec::new();
-    }
-
-    let hw_codecs = factory.video_encoder_codecs(VideoEncoderBackend::Hardware);
-    let preferred_mime = match requested_codec
+    has_hw_h264: bool,
+) -> &'static str {
+    match requested_codec
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
     {
@@ -333,16 +325,30 @@ fn select_preferred_video_codecs(
         Some("h264") => "video/h264",
         Some("av1") => "video/av1",
         _ => {
-            if hw_codecs.contains(&VideoCodec::H264) {
+            if has_hw_h264 {
                 "video/h264"
-            } else if max_fps <= 30 && !content_hint.eq_ignore_ascii_case("motion") {
-                "video/vp9"
             } else {
-                // Phase 0 confirmed libvpx VP8 holds 60 fps @ ~5.5 ms encode time.
+                // Default software Auto directly to VP8 instead of software VP9 (~1.5-2x lower
+                // CPU per viewer across multi-viewer P2P mesh sessions). Users can still pick
+                // VP9 explicitly in the Source Picker if desired.
                 "video/vp8"
             }
         }
-    };
+    }
+}
+
+fn select_preferred_video_codecs(
+    factory: &PeerConnectionFactory,
+    requested_codec: Option<&str>,
+) -> Vec<RtpCodecCapability> {
+    let caps = factory.get_rtp_sender_capabilities(MediaType::Video);
+    if caps.codecs.is_empty() {
+        return Vec::new();
+    }
+
+    let hw_codecs = factory.video_encoder_codecs(VideoEncoderBackend::Hardware);
+    let preferred_mime =
+        resolve_preferred_video_mime(requested_codec, hw_codecs.contains(&VideoCodec::H264));
 
     let mut primary = Vec::new();
     let mut rest = Vec::new();
@@ -1147,12 +1153,8 @@ impl NativeBroadcaster {
             .map_err(|e| format!("add_transceiver(video) failed: {e:?}"))?;
 
         let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
-        let preferred_codecs = select_preferred_video_codecs(
-            &factory,
-            session.codec.as_deref(),
-            max_fps,
-            &session.content_hint,
-        );
+        let preferred_codecs =
+            select_preferred_video_codecs(&factory, session.codec.as_deref());
         if !preferred_codecs.is_empty() {
             let _ = video_transceiver.set_codec_preferences(preferred_codecs);
         }
@@ -1729,5 +1731,16 @@ mod tests {
 
         // Never scale tiny windows below 320x180
         assert_eq!(compute_viewer_scale_down(640, 360, Some(100), Some(100)), 2.0);
+    }
+
+    #[test]
+    fn preferred_video_mime_uses_hw_h264_else_vp8_and_honors_overrides() {
+        assert_eq!(resolve_preferred_video_mime(None, true), "video/h264");
+        assert_eq!(resolve_preferred_video_mime(Some("auto"), true), "video/h264");
+        assert_eq!(resolve_preferred_video_mime(None, false), "video/vp8");
+        assert_eq!(resolve_preferred_video_mime(Some("auto"), false), "video/vp8");
+        assert_eq!(resolve_preferred_video_mime(Some("vp9"), false), "video/vp9");
+        assert_eq!(resolve_preferred_video_mime(Some("vp9"), true), "video/vp9");
+        assert_eq!(resolve_preferred_video_mime(Some("h264"), false), "video/h264");
     }
 }
