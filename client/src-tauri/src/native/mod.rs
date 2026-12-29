@@ -5,6 +5,8 @@ mod broadcaster;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod hw_encoder;
+#[cfg(windows)]
 mod sources;
 
 #[cfg(windows)]
