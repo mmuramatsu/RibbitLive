@@ -1195,4 +1195,34 @@ mod tests {
         assert!(t1.elapsed() < Duration::from_secs(1));
         stopper.join().unwrap();
     }
+
+    #[test]
+    fn shared_staging_pipeline_pending_remaining_computes_lock_free_delay() {
+        let signal = KeepaliveSignal::new();
+        let pipe = SharedStagingPipeline::new(signal);
+
+        // No pending frame -> None
+        assert_eq!(pipe.pending_remaining(100, PENDING_FLUSH_DELAY), None);
+
+        // Pending copied at t=100ms, checked at t=115ms -> 25ms remaining until 40ms flush
+        pipe.pending_copied_epoch_ms.store(100, Ordering::Release);
+        assert_eq!(
+            pipe.pending_remaining(115, PENDING_FLUSH_DELAY),
+            Some(Duration::from_millis(25))
+        );
+
+        // At t=140ms (elapsed == 40ms) -> Duration::ZERO (ready to flush immediately)
+        assert_eq!(
+            pipe.pending_remaining(140, PENDING_FLUSH_DELAY),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            pipe.pending_remaining(250, PENDING_FLUSH_DELAY),
+            Some(Duration::ZERO)
+        );
+
+        // clear() resets pending state back to None
+        pipe.clear();
+        assert_eq!(pipe.pending_remaining(300, PENDING_FLUSH_DELAY), None);
+    }
 }

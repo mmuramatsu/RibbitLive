@@ -1783,20 +1783,67 @@ mod tests {
             let stats = broadcaster.get_stats().await;
             assert!(stats.is_active);
             assert_eq!(stats.viewer_count, 1);
+            assert_eq!(stats.active_video_viewers, 1);
 
             if i == 0 {
-                // Verify per-viewer visibility pause & resolution scaling constraints apply cleanly.
+                // Verify per-viewer visibility pause & resolution scaling constraints update
+                // active_video_viewers accurately and handle repeated no-op updates cleanly.
                 broadcaster
                     .update_viewer_constraints(&format!("viewer-{i}"), false, Some(960), Some(540))
                     .expect("update_viewer_constraints(hidden)");
+                let hidden_stats = broadcaster.get_stats().await;
+                assert_eq!(hidden_stats.viewer_count, 1);
+                assert_eq!(hidden_stats.active_video_viewers, 0);
+
                 broadcaster
                     .update_viewer_constraints(&format!("viewer-{i}"), true, Some(960), Some(540))
                     .expect("update_viewer_constraints(visible)");
+                broadcaster
+                    .update_viewer_constraints(&format!("viewer-{i}"), true, Some(960), Some(540))
+                    .expect("update_viewer_constraints(no-op repeat)");
+                let resumed_stats = broadcaster.get_stats().await;
+                assert_eq!(resumed_stats.active_video_viewers, 1);
             }
+
+            // Capture a stats snapshot before restarting on cycle 0 so cycle 1 can verify
+            // stale in-flight stats from an older session_id are rejected cleanly.
+            let stale_snapshot = if i == 0 {
+                broadcaster.prepare_stats_snapshot()
+            } else {
+                None
+            };
 
             assert_eq!(broadcaster.remove_viewer(&format!("viewer-{i}")), 0);
             broadcaster.stop_broadcast();
             assert!(!broadcaster.is_active());
+
+            if let Some((stale_header, _)) = stale_snapshot {
+                // Restart a fresh session and confirm finalize_stats rejects the old session_id.
+                let noop_sink: EventSink = Arc::new(|_| {});
+                broadcaster
+                    .start_broadcast(
+                        NativeStartOptions {
+                            source_id: primary.id.clone(),
+                            max_width: 1280,
+                            max_height: 720,
+                            max_fps: 30,
+                            content_hint: "detail".to_string(),
+                            bitrate_kbps: 4000,
+                            codec: None,
+                            audio_choice: NativeAudioChoice::Off,
+                            ice_servers: Vec::new(),
+                        },
+                        noop_sink,
+                    )
+                    .expect("restart for stale stats session_id test");
+                let rejected = broadcaster.finalize_stats(stale_header, Vec::new());
+                assert!(
+                    !rejected.is_active,
+                    "finalize_stats must reject header from a prior broadcast session_id"
+                );
+                broadcaster.stop_broadcast();
+                assert!(!broadcaster.is_active());
+            }
         }
     }
 
