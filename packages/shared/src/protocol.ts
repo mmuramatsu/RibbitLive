@@ -65,6 +65,14 @@ export interface StopWatchingPayload {
   viewerId: string;
 }
 
+export interface ViewerConstraintsPayload {
+  targetBroadcasterId: string;
+  viewerId: string;
+  visible: boolean;
+  maxWidth?: number;
+  maxHeight?: number;
+}
+
 export interface WebRtcOfferPayload {
   targetId: string;
   senderId: string;
@@ -124,6 +132,10 @@ export type RoomStateMessage = SignalingEnvelope<'room-state', RoomStatePayload>
 export type ShareStatusMessage = SignalingEnvelope<'share-status', ShareStatusPayload>;
 export type WatchRequestMessage = SignalingEnvelope<'watch-request', WatchRequestPayload>;
 export type StopWatchingMessage = SignalingEnvelope<'stop-watching', StopWatchingPayload>;
+export type ViewerConstraintsMessage = SignalingEnvelope<
+  'viewer-constraints',
+  ViewerConstraintsPayload
+>;
 export type WebRtcOfferMessage = SignalingEnvelope<'webrtc-offer', WebRtcOfferPayload>;
 export type WebRtcAnswerMessage = SignalingEnvelope<'webrtc-answer', WebRtcAnswerPayload>;
 export type IceCandidateMessage = SignalingEnvelope<'ice-candidate', IceCandidateMessagePayload>;
@@ -138,6 +150,7 @@ export type ClientToServerMessage =
   | ShareStatusMessage
   | WatchRequestMessage
   | StopWatchingMessage
+  | ViewerConstraintsMessage
   | WebRtcOfferMessage
   | WebRtcAnswerMessage
   | IceCandidateMessage
@@ -150,6 +163,7 @@ export type ServerToClientMessage =
   | ShareStatusMessage
   | WatchRequestMessage
   | StopWatchingMessage
+  | ViewerConstraintsMessage
   | WebRtcOfferMessage
   | WebRtcAnswerMessage
   | IceCandidateMessage
@@ -164,6 +178,7 @@ export const SIGNALING_EVENT_TYPES = [
   'share-status',
   'watch-request',
   'stop-watching',
+  'viewer-constraints',
   'webrtc-offer',
   'webrtc-answer',
   'ice-candidate',
@@ -259,6 +274,29 @@ export function parseClientMessage(raw: string): ClientToServerMessage | null {
           viewerId: typeof payload.viewerId === 'string' ? payload.viewerId : '',
         },
       };
+
+    case 'viewer-constraints': {
+      if (!isNonEmptyString(payload.targetBroadcasterId) || typeof payload.visible !== 'boolean') {
+        return null;
+      }
+      const clampDim = (val: unknown, max: number): number | undefined => {
+        if (val === undefined || val === null) return undefined;
+        if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return undefined;
+        return Math.min(max, Math.max(64, Math.round(val)));
+      };
+      const maxWidth = clampDim(payload.maxWidth, 7680);
+      const maxHeight = clampDim(payload.maxHeight, 4320);
+      return {
+        type: 'viewer-constraints',
+        payload: {
+          targetBroadcasterId: payload.targetBroadcasterId,
+          viewerId: typeof payload.viewerId === 'string' ? payload.viewerId : '',
+          visible: payload.visible,
+          ...(maxWidth !== undefined ? { maxWidth } : {}),
+          ...(maxHeight !== undefined ? { maxHeight } : {}),
+        },
+      };
+    }
 
     case 'webrtc-offer':
       if (
@@ -399,6 +437,17 @@ export function parseServerMessage(raw: string): ServerToClientMessage | null {
       return null;
     }
     return parsed as unknown as ErrorMessage;
+  }
+
+  if (type === 'viewer-constraints') {
+    if (
+      typeof payload.targetBroadcasterId !== 'string' ||
+      typeof payload.viewerId !== 'string' ||
+      typeof payload.visible !== 'boolean'
+    ) {
+      return null;
+    }
+    return parsed as unknown as ViewerConstraintsMessage;
   }
 
   if (

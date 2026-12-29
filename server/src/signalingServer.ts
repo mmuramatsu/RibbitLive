@@ -280,6 +280,28 @@ export function createSignalingServer(
         return;
       }
 
+      case 'viewer-constraints': {
+        const { targetBroadcasterId, visible, maxWidth, maxHeight } = message.payload;
+        if (!roomManager.areInSameRoom(clientId, targetBroadcasterId)) {
+          return;
+        }
+        const viewer = roomManager.getParticipant(clientId);
+        if (!viewer || viewer.watchingBroadcasterId !== targetBroadcasterId) {
+          return;
+        }
+        sendTo(targetBroadcasterId, {
+          type: 'viewer-constraints',
+          payload: {
+            targetBroadcasterId,
+            viewerId: clientId,
+            visible,
+            ...(maxWidth !== undefined ? { maxWidth } : {}),
+            ...(maxHeight !== undefined ? { maxHeight } : {}),
+          },
+        });
+        return;
+      }
+
       case 'webrtc-offer': {
         const { targetId, sdp } = message.payload;
         if (!roomManager.areInSameRoom(clientId, targetId)) {

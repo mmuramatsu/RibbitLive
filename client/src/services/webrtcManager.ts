@@ -31,6 +31,7 @@ import {
   startNativeBroadcast,
   stopNativeBroadcast,
   updateNativeQuality as invokeUpdateNativeQuality,
+  updateNativeViewerConstraints,
   type NativeBroadcastStats,
   type NativeCodecChoice,
   type NativeIceServer,
@@ -90,6 +91,9 @@ interface PeerConnectionSlot {
   peerId: string;
   pc: RTCPeerConnection;
   pendingIceCandidates: IceCandidatePayload[];
+  visible?: boolean;
+  requestedMaxWidth?: number;
+  requestedMaxHeight?: number;
 }
 
 interface ExtendedDisplayMediaOptions extends DisplayMediaStreamOptions {
@@ -157,6 +161,30 @@ function enhanceOpusSdp(sdp: string): string {
   });
 }
 
+function computeViewerScaleDown(
+  capW: number,
+  capH: number,
+  reqW?: number,
+  reqH?: number,
+): number {
+  if (!reqW || !reqH || capW <= 0 || capH <= 0 || reqW <= 0 || reqH <= 0) {
+    return 1;
+  }
+  const raw = Math.max(capW / reqW, capH / reqH);
+  if (!Number.isFinite(raw) || raw < 1.25) {
+    return 1;
+  }
+  const maxAllowedW = Math.max(capW / 320, 1);
+  const maxAllowedH = Math.max(capH / 180, 1);
+  const capped = Math.min(raw, maxAllowedW, maxAllowedH, 4);
+  for (const step of [4, 3, 2.5, 2, 1.5, 1.25]) {
+    if (capped >= step) {
+      return step;
+    }
+  }
+  return 1;
+}
+
 function streamStatsEqual(a: StreamStats | null, b: StreamStats): boolean {
   if (!a) return false;
   return (
@@ -217,6 +245,10 @@ export class WebRTCManager {
   private lastVideoTimestamp = 0;
   private lastAudioBytes = 0;
   private lastAudioTimestamp = 0;
+  private viewerConstraints: { visible: boolean; maxWidth?: number; maxHeight?: number } = {
+    visible: true,
+  };
+  private lastSentConstraintsKey: string | null = null;
 
   constructor(callbacks: WebRTCManagerCallbacks) {
     this.callbacks = callbacks;
@@ -986,6 +1018,11 @@ export class WebRTCManager {
     this.captureSurface = this.extractCaptureSurface(newVideoTrack);
     this.lastVideoTrackLabel = newVideoTrack.label ?? '';
 
+    // Re-apply per-viewer visibility & resolution scaling for the new source dimensions.
+    for (const slot of this.outboundSlots.values()) {
+      void this.applyBrowserViewerConstraints(slot);
+    }
+
     // 3. Keep audio synchronized with the new source.
     if (useNativeAudio) {
       if (audioChoice.kind === 'off') {
@@ -1345,6 +1382,63 @@ export class WebRTCManager {
     }
   }
 
+  async handleViewerConstraints(
+    viewerId: string,
+    visible: boolean,
+    maxWidth?: number,
+    maxHeight?: number,
+  ): Promise<void> {
+    if (this.nativeActive) {
+      try {
+        await updateNativeViewerConstraints(viewerId, visible, maxWidth, maxHeight);
+      } catch {
+        // Ignore benign races if viewer disconnected while constraints were in flight
+      }
+      return;
+    }
+
+    const slot = this.outboundSlots.get(viewerId);
+    if (!slot) {
+      return;
+    }
+    slot.visible = visible;
+    if (maxWidth && maxHeight) {
+      slot.requestedMaxWidth = maxWidth;
+      slot.requestedMaxHeight = maxHeight;
+    }
+    await this.applyBrowserViewerConstraints(slot);
+  }
+
+  private async applyBrowserViewerConstraints(slot: PeerConnectionSlot): Promise<void> {
+    const videoSender = this.findSenderByKind(slot.pc, 'video');
+    if (!videoSender || typeof videoSender.getParameters !== 'function') {
+      return;
+    }
+    try {
+      const params = videoSender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      const settings = this.activeVideoTrack?.getSettings();
+      const capW = settings?.width ?? 0;
+      const capH = settings?.height ?? 0;
+      const scale = computeViewerScaleDown(
+        capW,
+        capH,
+        slot.requestedMaxWidth,
+        slot.requestedMaxHeight,
+      );
+      const isVisible = slot.visible ?? true;
+      for (const enc of params.encodings) {
+        enc.active = isVisible;
+        enc.scaleResolutionDownBy = scale;
+      }
+      await videoSender.setParameters(params);
+    } catch {
+      // Ignore if browser rejects setParameters during teardown or before negotiation finishes
+    }
+  }
+
   private closeOutboundConnection(viewerId: string): void {
     const slot = this.outboundSlots.get(viewerId);
     if (!slot) return;
@@ -1384,6 +1478,7 @@ export class WebRTCManager {
     }
 
     this.watchingBroadcasterId = broadcasterId;
+    this.lastSentConstraintsKey = null;
     this.earlyInboundCandidates.delete(broadcasterId);
     this.callbacks.onRemoteStreamChange(broadcasterId, null, false);
     this.callbacks.onStreamStatsChange(null);
@@ -1400,6 +1495,7 @@ export class WebRTCManager {
   stopWatching(notifyServer = true): void {
     const prevBroadcaster = this.watchingBroadcasterId;
     this.watchingBroadcasterId = null;
+    this.lastSentConstraintsKey = null;
     this.stopStatsPolling();
 
     if (this.inboundSlot) {
@@ -1430,6 +1526,37 @@ export class WebRTCManager {
 
     this.callbacks.onRemoteStreamChange(null, null, false);
     this.callbacks.onStreamStatsChange(null);
+  }
+
+  updateViewerConstraints(visible: boolean, maxWidth?: number, maxHeight?: number): void {
+    this.viewerConstraints = {
+      visible,
+      maxWidth: maxWidth ?? this.viewerConstraints.maxWidth,
+      maxHeight: maxHeight ?? this.viewerConstraints.maxHeight,
+    };
+    this.sendViewerConstraintsIfNeeded();
+  }
+
+  private sendViewerConstraintsIfNeeded(): void {
+    const broadcasterId = this.watchingBroadcasterId;
+    if (!broadcasterId || !this.inboundSlot) {
+      return;
+    }
+    const { visible, maxWidth, maxHeight } = this.viewerConstraints;
+    const key = `${broadcasterId}|${visible ? 1 : 0}|${visible && maxWidth ? maxWidth : ''}|${visible && maxHeight ? maxHeight : ''}`;
+    if (this.lastSentConstraintsKey === key) {
+      return;
+    }
+    this.lastSentConstraintsKey = key;
+    this.callbacks.sendSignal({
+      type: 'viewer-constraints',
+      payload: {
+        targetBroadcasterId: broadcasterId,
+        viewerId: this.selfId,
+        visible,
+        ...(visible && maxWidth && maxHeight ? { maxWidth, maxHeight } : {}),
+      },
+    });
   }
 
   handleBroadcasterStopped(broadcasterId: string): void {
@@ -1554,6 +1681,8 @@ export class WebRTCManager {
           },
         },
       });
+
+      this.sendViewerConstraintsIfNeeded();
 
       if (!canReuseExisting) {
         this.startStatsPolling(pc);

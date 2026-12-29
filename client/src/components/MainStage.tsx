@@ -11,6 +11,7 @@ interface MainStageProps {
   hasLocalAudio: boolean;
   activeViewerCount: number;
   onStopWatching: () => void;
+  onViewerConstraintsChange: (visible: boolean, maxWidth?: number, maxHeight?: number) => void;
 }
 
 function formatBitrate(kbps: number): string {
@@ -29,9 +30,12 @@ export function MainStage({
   hasLocalAudio,
   activeViewerCount,
   onStopWatching,
+  onViewerConstraintsChange,
 }: MainStageProps) {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const onConstraintsRef = useRef(onViewerConstraintsChange);
+  onConstraintsRef.current = onViewerConstraintsChange;
 
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
@@ -115,6 +119,146 @@ export function MainStage({
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
   }, []);
+
+  // Report viewer tab/window visibility and rendered <video> physical pixel size so the
+  // broadcaster can pause video encoding while hidden (#2) and match display resolution (#3).
+  useEffect(() => {
+    if (!isViewing) return;
+
+    const HIDE_DEBOUNCE_MS = 1500;
+    const SHRINK_DEBOUNCE_MS = 500;
+    const GROW_DEBOUNCE_MS = 150;
+    const SIZE_JITTER_PX = 64;
+
+    let hideTimer: number | null = null;
+    let resizeTimer: number | null = null;
+    let lastReportedVisible: boolean | null = null;
+    let lastReportedWidth = 0;
+    let lastReportedHeight = 0;
+
+    const clearHideTimer = () => {
+      if (hideTimer !== null) {
+        window.clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    };
+
+    const clearResizeTimer = () => {
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
+    };
+
+    const measurePhysicalSize = (): { w: number; h: number } | null => {
+      const target = videoRef.current ?? stageContainerRef.current;
+      if (!target) return null;
+      const rect = target.getBoundingClientRect();
+      if (rect.width < 32 || rect.height < 32) return null;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      return {
+        w: Math.max(64, Math.round(rect.width * dpr)),
+        h: Math.max(64, Math.round(rect.height * dpr)),
+      };
+    };
+
+    const emit = (visible: boolean, dims?: { w: number; h: number } | null) => {
+      lastReportedVisible = visible;
+      if (visible && dims) {
+        lastReportedWidth = dims.w;
+        lastReportedHeight = dims.h;
+        onConstraintsRef.current(true, dims.w, dims.h);
+      } else if (visible) {
+        onConstraintsRef.current(true);
+      } else {
+        onConstraintsRef.current(false);
+      }
+    };
+
+    const scheduleSizeUpdate = (immediate = false) => {
+      if (document.hidden) return;
+      const dims = measurePhysicalSize();
+      if (!dims) return;
+
+      const hasPrior = lastReportedWidth > 0 && lastReportedHeight > 0;
+      const dw = Math.abs(dims.w - lastReportedWidth);
+      const dh = Math.abs(dims.h - lastReportedHeight);
+      if (hasPrior && lastReportedVisible === true && !immediate && dw < SIZE_JITTER_PX && dh < SIZE_JITTER_PX) {
+        return;
+      }
+
+      clearResizeTimer();
+      if (immediate || !hasPrior) {
+        emit(true, dims);
+        return;
+      }
+
+      const isGrowing = dims.w > lastReportedWidth || dims.h > lastReportedHeight;
+      const delayMs = isGrowing ? GROW_DEBOUNCE_MS : SHRINK_DEBOUNCE_MS;
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        if (!document.hidden) {
+          emit(true, measurePhysicalSize() ?? dims);
+        }
+      }, delayMs);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearResizeTimer();
+        clearHideTimer();
+        hideTimer = window.setTimeout(() => {
+          hideTimer = null;
+          if (document.hidden) {
+            emit(false);
+          }
+        }, HIDE_DEBOUNCE_MS);
+      } else {
+        // Returning to the stream resumes video immediately with zero debounce.
+        clearHideTimer();
+        clearResizeTimer();
+        emit(true, measurePhysicalSize());
+      }
+    };
+
+    const handleWindowResize = () => {
+      scheduleSizeUpdate(false);
+    };
+
+    const handleFullscreenForConstraints = () => {
+      // Entering fullscreen snaps scale_resolution_down_by back to 1.0 immediately.
+      scheduleSizeUpdate(Boolean(document.fullscreenElement));
+    };
+
+    // Emit initial state as soon as viewing starts.
+    if (document.hidden) {
+      emit(false);
+    } else {
+      emit(true, measurePhysicalSize());
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('fullscreenchange', handleFullscreenForConstraints);
+    window.addEventListener('resize', handleWindowResize);
+
+    let observer: ResizeObserver | null = null;
+    const observedEl = videoRef.current ?? stageContainerRef.current;
+    if (observedEl && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        scheduleSizeUpdate(false);
+      });
+      observer.observe(observedEl);
+    }
+
+    return () => {
+      clearHideTimer();
+      clearResizeTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenForConstraints);
+      window.removeEventListener('resize', handleWindowResize);
+      observer?.disconnect();
+    };
+  }, [isViewing, broadcaster?.id]);
 
   const toggleMute = () => {
     setAutoplayMutedNotice(false);

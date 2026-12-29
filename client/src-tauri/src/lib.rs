@@ -75,6 +75,7 @@ pub fn run() {
             native::native_handle_answer,
             native::native_handle_ice,
             native::native_remove_viewer,
+            native::native_update_viewer_constraints,
             native::native_stop_broadcast,
             native::native_get_stats,
         ])

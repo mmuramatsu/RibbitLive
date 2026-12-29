@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import { WebSocket } from 'ws';
 import {
+  parseClientMessage,
   parseServerMessage,
   serializeMessage,
   type ClientToServerMessage,
@@ -418,6 +419,115 @@ describe('SignalingServer end-to-end flows', () => {
         bannedRetryToken.close(),
         bannedRetryIp.close(),
       ]);
+    }
+  });
+
+  it('validates and forwards viewer-constraints only to the actively watched broadcaster', async () => {
+    // Parser validation and clamping checks
+    assert.equal(
+      parseClientMessage(JSON.stringify({ type: 'viewer-constraints', payload: { targetBroadcasterId: 'b1' } })),
+      null,
+    );
+    const clamped = parseClientMessage(
+      JSON.stringify({
+        type: 'viewer-constraints',
+        payload: { targetBroadcasterId: 'b1', visible: true, maxWidth: 16, maxHeight: 99999 },
+      }),
+    );
+    assert.deepEqual(clamped, {
+      type: 'viewer-constraints',
+      payload: {
+        targetBroadcasterId: 'b1',
+        viewerId: '',
+        visible: true,
+        maxWidth: 64,
+        maxHeight: 4320,
+      },
+    });
+
+    const broadcaster = await TestPeer.connect(wsUrl);
+    const viewer = await TestPeer.connect(wsUrl);
+    const bystander = await TestPeer.connect(wsUrl);
+
+    try {
+      broadcaster.send({ type: 'join-room', payload: { roomId: 'vc-room', userName: 'Alice' } });
+      const bState = await broadcaster.nextMessage('room-state');
+      const broadcasterId = bState.payload.selfId!;
+
+      viewer.send({ type: 'join-room', payload: { roomId: 'vc-room', userName: 'Bob' } });
+      const [vState] = await Promise.all([
+        viewer.nextMessage('room-state'),
+        broadcaster.nextMessage('room-state'),
+      ]);
+      const viewerId = vState.payload.selfId!;
+
+      bystander.send({ type: 'join-room', payload: { roomId: 'vc-room', userName: 'Carol' } });
+      await Promise.all([
+        bystander.nextMessage('room-state'),
+        broadcaster.nextMessage('room-state'),
+        viewer.nextMessage('room-state'),
+      ]);
+
+      broadcaster.send({ type: 'share-status', payload: { userId: broadcasterId, isSharing: true } });
+      await Promise.all([
+        viewer.nextMessage('share-status'),
+        viewer.nextMessage('room-state'),
+      ]);
+
+      // Bystander who is NOT watching sends viewer-constraints -> must be ignored
+      bystander.send({
+        type: 'viewer-constraints',
+        payload: {
+          targetBroadcasterId: broadcasterId,
+          viewerId: 'spoofed-id',
+          visible: false,
+        },
+      });
+
+      // Viewer starts watching and sends constraints with spoofed viewerId -> server overwrites viewerId
+      viewer.send({
+        type: 'watch-request',
+        payload: { targetBroadcasterId: broadcasterId, viewerId },
+      });
+      await broadcaster.nextMessage('watch-request');
+
+      viewer.send({
+        type: 'viewer-constraints',
+        payload: {
+          targetBroadcasterId: broadcasterId,
+          viewerId: 'spoofed-id',
+          visible: true,
+          maxWidth: 960,
+          maxHeight: 540,
+        },
+      });
+
+      const forwarded = await broadcaster.nextMessage('viewer-constraints');
+      assert.deepEqual(forwarded.payload, {
+        targetBroadcasterId: broadcasterId,
+        viewerId,
+        visible: true,
+        maxWidth: 960,
+        maxHeight: 540,
+      });
+
+      // Viewer hides tab -> visible: false forwarded cleanly
+      viewer.send({
+        type: 'viewer-constraints',
+        payload: {
+          targetBroadcasterId: broadcasterId,
+          viewerId,
+          visible: false,
+        },
+      });
+      const hiddenMsg = await broadcaster.nextMessage('viewer-constraints');
+      assert.deepEqual(hiddenMsg.payload, {
+        targetBroadcasterId: broadcasterId,
+        viewerId,
+        visible: false,
+      });
+    } finally {
+      await Promise.all([broadcaster.close(), viewer.close(), bystander.close()]);
     }
   });
 });

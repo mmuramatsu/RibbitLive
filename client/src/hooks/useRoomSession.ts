@@ -59,6 +59,7 @@ export interface RoomSessionActions {
   stopSharing: () => void;
   watchBroadcaster: (broadcasterId: string) => void;
   stopWatching: () => void;
+  updateViewerConstraints: (visible: boolean, maxWidth?: number, maxHeight?: number) => void;
   kickUser: (targetUserId: string) => void;
   banUser: (targetUserId: string) => void;
   unbanUser: (banId: string) => void;
@@ -208,6 +209,16 @@ export function useRoomSession(
 
           case 'stop-watching': {
             webrtc.handleStopWatching(message.payload.viewerId);
+            break;
+          }
+
+          case 'viewer-constraints': {
+            void webrtc.handleViewerConstraints(
+              message.payload.viewerId,
+              message.payload.visible,
+              message.payload.maxWidth,
+              message.payload.maxHeight,
+            );
             break;
           }
 
@@ -377,6 +388,13 @@ export function useRoomSession(
     webrtcRef.current?.stopWatching(true);
   }, []);
 
+  const updateViewerConstraints = useCallback(
+    (visible: boolean, maxWidth?: number, maxHeight?: number) => {
+      webrtcRef.current?.updateViewerConstraints(visible, maxWidth, maxHeight);
+    },
+    [],
+  );
+
   const kickUser = useCallback((targetUserId: string) => {
     signalingRef.current?.send({
       type: 'kick-user',
@@ -437,6 +455,7 @@ export function useRoomSession(
     stopSharing,
     watchBroadcaster,
     stopWatching,
+    updateViewerConstraints,
     kickUser,
     banUser,
     unbanUser,

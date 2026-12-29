@@ -235,6 +235,20 @@ export async function removeNativeViewer(viewerId: string): Promise<number> {
   return invoke<number>('native_remove_viewer', { viewerId });
 }
 
+export async function updateNativeViewerConstraints(
+  viewerId: string,
+  visible: boolean,
+  maxWidth?: number,
+  maxHeight?: number,
+): Promise<void> {
+  await invoke('native_update_viewer_constraints', {
+    viewerId,
+    visible,
+    maxWidth: maxWidth ?? null,
+    maxHeight: maxHeight ?? null,
+  });
+}
+
 export async function stopNativeBroadcast(): Promise<void> {
   await invoke('native_stop_broadcast');
 }

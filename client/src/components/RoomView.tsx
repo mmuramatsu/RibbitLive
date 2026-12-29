@@ -51,6 +51,7 @@ export function RoomView({
         hasLocalAudio={session.hasLocalAudio}
         activeViewerCount={session.activeViewerCount}
         onStopWatching={session.stopWatching}
+        onViewerConstraintsChange={session.updateViewerConstraints}
       />
 
       <RoomSidebar

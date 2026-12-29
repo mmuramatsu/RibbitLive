@@ -132,6 +132,18 @@ mod imp {
     }
 
     #[tauri::command]
+    pub async fn native_update_viewer_constraints(
+        viewer_id: String,
+        visible: bool,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        state: tauri::State<'_, NativeBroadcastState>,
+    ) -> Result<(), String> {
+        let mut broadcaster = state.inner.lock().await;
+        broadcaster.update_viewer_constraints(&viewer_id, visible, max_width, max_height)
+    }
+
+    #[tauri::command]
     pub async fn native_stop_broadcast(
         state: tauri::State<'_, NativeBroadcastState>,
     ) -> Result<(), String> {
@@ -249,6 +261,17 @@ mod imp {
         _state: tauri::State<'_, NativeBroadcastState>,
     ) -> Result<usize, String> {
         Ok(0)
+    }
+
+    #[tauri::command]
+    pub async fn native_update_viewer_constraints(
+        _viewer_id: String,
+        _visible: bool,
+        _max_width: Option<u32>,
+        _max_height: Option<u32>,
+        _state: tauri::State<'_, NativeBroadcastState>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     #[tauri::command]
