@@ -24,7 +24,6 @@ use libwebrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::stats::{IceCandidatePairState, QualityLimitationReason, RtcStats};
 use libwebrtc::video_codec::VideoCodec;
-use libwebrtc::video_frame::{I420Buffer, VideoFrame};
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_track::RtcVideoTrack;
@@ -33,8 +32,8 @@ use libwebrtc::MediaType;
 use crate::audio::{self, CaptureHandle as AudioCaptureHandle, LoopbackTarget};
 
 use super::capture::{
-    compute_scaled_dimensions, CaptureLimits, CaptureMetrics, CaptureSession,
-    SharedStagingPipeline, PENDING_FLUSH_DELAY,
+    compute_scaled_dimensions, CaptureLimits, CaptureMetrics, CaptureSession, FlushOutcome,
+    KeepaliveSignal, LastFrameCache, SharedStagingPipeline, PENDING_FLUSH_DELAY,
 };
 use super::signaling::{
     enhance_opus_sdp, CaptureSourceKind, NativeAudioChoice, NativeAudioStatus,
@@ -52,42 +51,6 @@ const AUDIO_10MS_SAMPLES: usize = (audio::SAMPLE_RATE as usize / 100) * (audio::
 const AUDIO_MAX_QUEUED_SAMPLES: usize = AUDIO_10MS_SAMPLES * 8;
 
 pub type EventSink = Arc<dyn Fn(NativeSignalEvent) + Send + Sync>;
-
-/// Interruptible stop signal backed by a `Condvar` so worker threads wake in < 0.1 ms on shutdown.
-struct StopSignal {
-    stopped: StdMutex<bool>,
-    cv: Condvar,
-}
-
-impl StopSignal {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            stopped: StdMutex::new(false),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn trigger(&self) {
-        if let Ok(mut guard) = self.stopped.lock() {
-            *guard = true;
-            self.cv.notify_all();
-        }
-    }
-
-    /// Waits for `duration` or returns `true` immediately if stop has been triggered.
-    fn wait_timeout(&self, duration: Duration) -> bool {
-        let Ok(guard) = self.stopped.lock() else {
-            return true;
-        };
-        if *guard {
-            return true;
-        }
-        let Ok((guard, _)) = self.cv.wait_timeout(guard, duration) else {
-            return true;
-        };
-        *guard
-    }
-}
 
 /// Idle-aware control signal for the 10 ms audio pacer thread.
 /// Sleeps on a `Condvar` (0 Hz) whenever there are 0 viewers or audio is disabled,
@@ -227,8 +190,8 @@ struct BroadcastSession {
     staging_pipeline: SharedStagingPipeline,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
-    last_frame: Arc<StdMutex<Option<VideoFrame<I420Buffer>>>>,
-    keepalive_stop: Arc<StopSignal>,
+    last_frame: Arc<StdMutex<LastFrameCache>>,
+    keepalive_signal: Arc<KeepaliveSignal>,
     keepalive_thread: Option<StdJoinHandle<()>>,
     viewer_count_atomic: Arc<AtomicUsize>,
     active_video_viewers_atomic: Arc<AtomicUsize>,
@@ -247,7 +210,7 @@ impl BroadcastSession {
     fn shutdown(mut self) {
         // 1. Stop all producers deterministically and join their threads BEFORE closing PCs
         //    or dropping WebRTC tracks/sources.
-        self.keepalive_stop.trigger();
+        self.keepalive_signal.stop();
         if let Some(handle) = self.keepalive_thread.take() {
             let _ = handle.join();
         }
@@ -477,9 +440,13 @@ fn current_capture_output_dims(session: &BroadcastSession) -> (u32, u32) {
 
 fn sync_active_video_viewers(session: &BroadcastSession) {
     let visible_count = session.viewers.values().filter(|s| s.visible).count();
-    session
+    let prev = session
         .active_video_viewers_atomic
-        .store(visible_count, Ordering::SeqCst);
+        .swap(visible_count, Ordering::SeqCst);
+    if prev == 0 && visible_count > 0 {
+        // Wake keepalive immediately in case a pending staging frame was waiting during standby.
+        session.keepalive_signal.notify();
+    }
 }
 
 fn apply_pc_bitrate(pc: &PeerConnection, bitrate_kbps: u32) {
@@ -807,11 +774,12 @@ impl NativeBroadcaster {
 
         let limits = CaptureLimits::new(opts.max_width, opts.max_height, max_fps);
         let metrics = CaptureMetrics::new();
-        let last_frame: Arc<StdMutex<Option<VideoFrame<I420Buffer>>>> =
-            Arc::new(StdMutex::new(None));
+        let last_frame: Arc<StdMutex<LastFrameCache>> =
+            Arc::new(StdMutex::new(LastFrameCache::default()));
         let viewer_count_atomic = Arc::new(AtomicUsize::new(0));
         let active_video_viewers_atomic = Arc::new(AtomicUsize::new(0));
-        let staging_pipeline = SharedStagingPipeline::new();
+        let keepalive_signal = KeepaliveSignal::new();
+        let staging_pipeline = SharedStagingPipeline::new(Arc::clone(&keepalive_signal));
 
         let on_closed_sink = Arc::clone(&event_sink);
         let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -839,12 +807,12 @@ impl NativeBroadcaster {
         };
 
         // Static-screen keepalive & staging-ring tail flush:
-        // - If WGC goes quiet for >= 40 ms while a frame is pending in the 2-slot D3D11 staging
-        //   ring, flush that final frame immediately so clicks/scrolls never leave a stale image.
-        // - If WGC has no pixel changes for >= 500 ms while visible viewers are connected,
-        //   re-push the latest I420 frame (zero-copy) so late-joining viewers render fast.
-        let keepalive_stop = StopSignal::new();
-        let ka_stop = Arc::clone(&keepalive_stop);
+        // - Woken immediately via `KeepaliveSignal` when a frame enters the pending staging slot,
+        //   then sleeps the exact remaining time up to 40 ms so clicks/scrolls flush promptly.
+        // - Checks pending age lock-free during active motion (zero mutex contention with WGC).
+        // - If WGC has no pixel changes and no pending frame for >= 500 ms while visible viewers
+        //   are connected, re-pushes the latest I420 frame (zero-copy) for fast late-join recovery.
+        let ka_signal = Arc::clone(&keepalive_signal);
         let ka_viewers = Arc::clone(&active_video_viewers_atomic);
         let ka_limits = limits.clone();
         let ka_metrics = metrics.clone();
@@ -854,38 +822,61 @@ impl NativeBroadcaster {
         let keepalive_thread = thread::Builder::new()
             .name("ribbit-live-video-keepalive".to_string())
             .spawn(move || {
+                let mut last_keepalive_at = Instant::now();
                 loop {
-                    let wait_ms = if ka_viewers.load(Ordering::Relaxed) > 0
-                        && ka_staging.has_pending()
-                    {
-                        40
-                    } else {
-                        500
-                    };
-                    if ka_stop.wait_timeout(Duration::from_millis(wait_ms)) {
-                        break;
-                    }
-                    if ka_viewers.load(Ordering::Relaxed) == 0 {
-                        continue;
-                    }
-                    if ka_staging.flush_if_stale(
-                        PENDING_FLUSH_DELAY,
-                        &ka_source,
-                        &ka_limits,
-                        &ka_metrics,
-                        &ka_last_frame,
-                    ) {
-                        continue;
-                    }
+                    let gen_before = ka_signal.generation();
+                    let active_viewers = ka_viewers.load(Ordering::Relaxed);
                     let now_ms = ka_metrics.elapsed_ms();
-                    let last_ms = ka_metrics.last_frame_epoch_ms.load(Ordering::Relaxed);
-                    if last_ms > 0 && now_ms.saturating_sub(last_ms) >= 500 {
-                        if let Ok(mut guard) = ka_last_frame.lock() {
-                            if let Some(ref mut vf) = *guard {
-                                vf.timestamp_us = ka_metrics.elapsed_us();
-                                ka_source.capture_frame(vf);
+
+                    let wait = if active_viewers > 0 {
+                        if let Some(rem) = ka_staging.pending_remaining(now_ms, PENDING_FLUSH_DELAY)
+                        {
+                            if rem.is_zero() {
+                                match ka_staging.flush_if_stale(
+                                    PENDING_FLUSH_DELAY,
+                                    &ka_source,
+                                    &ka_limits,
+                                    &ka_metrics,
+                                    &ka_last_frame,
+                                ) {
+                                    FlushOutcome::Flushed => {
+                                        last_keepalive_at = Instant::now();
+                                        continue;
+                                    }
+                                    FlushOutcome::Empty => continue,
+                                    FlushOutcome::NotReady(still_rem) => {
+                                        still_rem.max(Duration::from_millis(1))
+                                    }
+                                }
+                            } else {
+                                rem
+                            }
+                        } else {
+                            let last_ms = ka_metrics.last_frame_epoch_ms.load(Ordering::Relaxed);
+                            let since_capture_ms = now_ms.saturating_sub(last_ms);
+                            if last_ms > 0
+                                && since_capture_ms >= 500
+                                && last_keepalive_at.elapsed() >= Duration::from_millis(500)
+                            {
+                                if let Ok(mut guard) = ka_last_frame.lock() {
+                                    guard.repush_latest(ka_metrics.elapsed_us(), &ka_source);
+                                }
+                                last_keepalive_at = Instant::now();
+                                Duration::from_millis(500)
+                            } else if last_ms > 0 && since_capture_ms < 500 {
+                                Duration::from_millis(500 - since_capture_ms)
+                            } else {
+                                Duration::from_millis(500)
+                                    .saturating_sub(last_keepalive_at.elapsed())
+                                    .max(Duration::from_millis(10))
                             }
                         }
+                    } else {
+                        Duration::from_millis(500)
+                    };
+
+                    if ka_signal.wait_until_or_notified(gen_before, wait) {
+                        break;
                     }
                 }
             })
@@ -918,7 +909,7 @@ impl NativeBroadcaster {
             limits,
             metrics,
             last_frame,
-            keepalive_stop,
+            keepalive_signal,
             keepalive_thread,
             viewer_count_atomic,
             active_video_viewers_atomic,
@@ -993,7 +984,7 @@ impl NativeBroadcaster {
         session.metrics.last_raw_width.store(0, Ordering::Relaxed);
         session.metrics.last_raw_height.store(0, Ordering::Relaxed);
         if let Ok(mut cached) = session.last_frame.lock() {
-            *cached = None;
+            cached.clear();
         }
 
         let on_closed_sink = Arc::clone(&event_sink);
@@ -1193,10 +1184,7 @@ impl NativeBroadcaster {
         // desktop renders immediately instead of waiting for the 500 ms keepalive tick.
         if !was_visible && visible {
             if let Ok(mut guard) = session.last_frame.lock() {
-                if let Some(ref mut vf) = *guard {
-                    vf.timestamp_us = session.metrics.elapsed_us();
-                    session.video_source.capture_frame(vf);
-                }
+                guard.repush_latest(session.metrics.elapsed_us(), &session.video_source);
             }
         }
 
@@ -1391,10 +1379,7 @@ impl NativeBroadcaster {
         // Re-push latest cached frame so a newly-answered viewer renders immediately even on a
         // completely static desktop.
         if let Ok(mut guard) = session.last_frame.lock() {
-            if let Some(ref mut vf) = *guard {
-                vf.timestamp_us = session.metrics.elapsed_us();
-                session.video_source.capture_frame(vf);
-            }
+            guard.repush_latest(session.metrics.elapsed_us(), &session.video_source);
         }
 
         Ok(())

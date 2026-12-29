@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
@@ -173,12 +173,155 @@ struct PendingSlot {
     slot_idx: usize,
     width: u32,
     height: u32,
+    seq: u64,
+    captured_timestamp_us: i64,
     copied_at: Instant,
+}
+
+struct KeepaliveSignalState {
+    stopped: bool,
+    wake_gen: u64,
+}
+
+/// Interruptible wait signal for the video keepalive & staging-ring tail-flush thread.
+/// Supports immediate shutdown (`stop()`) and race-free coalesced wakeups (`generation()` +
+/// `wait_until_or_notified()`) when a frame enters the pending staging slot or a viewer returns.
+pub(crate) struct KeepaliveSignal {
+    state: Mutex<KeepaliveSignalState>,
+    cv: Condvar,
+}
+
+impl KeepaliveSignal {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(KeepaliveSignalState {
+                stopped: false,
+                wake_gen: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().map(|g| g.wake_gen).unwrap_or(0)
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.wake_gen = guard.wake_gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stopped = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Waits up to `duration` unless `stop()` was called or `wake_gen` advanced past `seen_gen`.
+    /// Returns `true` if stopped, `false` on timeout or wakeup notification.
+    pub(crate) fn wait_until_or_notified(&self, seen_gen: u64, duration: Duration) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return true;
+        };
+        if guard.stopped {
+            return true;
+        }
+        if guard.wake_gen != seen_gen || duration.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + duration;
+        loop {
+            if guard.stopped {
+                return true;
+            }
+            if guard.wake_gen != seen_gen {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((next, _)) = self.cv.wait_timeout(guard, remaining) else {
+                return true;
+            };
+            guard = next;
+        }
+    }
+}
+
+/// Ordered frame delivery gate + latest-frame cache shared between the WGC capture callback,
+/// the staging-ring tail-flush thread, and static-screen / viewer-resume re-push paths.
+/// Enforces strict lock ordering: `StagingPipeline` lock is always released before acquiring this.
+#[derive(Default)]
+pub(crate) struct LastFrameCache {
+    frame: Option<VideoFrame<I420Buffer>>,
+    last_seq: u64,
+    last_timestamp_us: i64,
+}
+
+impl LastFrameCache {
+    pub(crate) fn clear(&mut self) {
+        self.frame = None;
+        self.last_seq = 0;
+        self.last_timestamp_us = 0;
+    }
+
+    /// Delivers a newly converted frame only if `seq` is strictly newer than the last delivered
+    /// frame, preventing stale keepalive flushes from overtaking newer WGC frames or inverting
+    /// timestamps. Returns `true` when accepted.
+    pub(crate) fn commit_frame(
+        &mut self,
+        seq: u64,
+        captured_timestamp_us: i64,
+        buffer: I420Buffer,
+        push_to_source: Option<&NativeVideoSource>,
+    ) -> bool {
+        if seq <= self.last_seq {
+            return false;
+        }
+        let ts = captured_timestamp_us.max(self.last_timestamp_us.saturating_add(1));
+        let vf = VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: ts,
+            frame_metadata: None,
+            buffer,
+        };
+        if let Some(source) = push_to_source {
+            source.capture_frame(&vf);
+        }
+        self.last_seq = seq;
+        self.last_timestamp_us = ts;
+        self.frame = Some(vf);
+        true
+    }
+
+    /// Re-pushes the latest cached frame (zero-copy) for static-screen keepalive or instant
+    /// viewer join/resume recovery, advancing its timestamp monotonically.
+    pub(crate) fn repush_latest(&mut self, now_us: i64, source: &NativeVideoSource) -> bool {
+        let Some(ref mut vf) = self.frame else {
+            return false;
+        };
+        let ts = now_us.max(self.last_timestamp_us.saturating_add(1));
+        vf.timestamp_us = ts;
+        self.last_timestamp_us = ts;
+        source.capture_frame(vf);
+        true
+    }
+}
+
+pub(crate) enum FlushOutcome {
+    Flushed,
+    NotReady(Duration),
+    Empty,
 }
 
 /// Owns the reusable 2-slot D3D11 staging texture ring (#6) and persistent full-resolution
 /// pre-scale `I420Buffer` scratch buffer (#8). All D3D11 context operations are serialized
-/// behind the owning `Mutex` AND protected with `ID3D11Multithread::SetMultithreadProtected(true)`.
+/// behind the owning `Mutex` AND protected with `ID3D11Multithread::SetMultithreadProtected(true)`
+/// on the immediate device context (falling back to synchronous WGC-thread readback if unavailable).
 struct StagingPipeline {
     context: Option<ID3D11DeviceContext>,
     slots: Vec<ID3D11Texture2D>,
@@ -186,13 +329,16 @@ struct StagingPipeline {
     height: u32,
     format: DXGI_FORMAT,
     write_idx: usize,
+    next_seq: u64,
     pending: Option<PendingSlot>,
     scratch_i420: Option<(u32, u32, I420Buffer)>,
+    multithread_checked: bool,
     multithread_enabled: bool,
 }
 
 // Safety: `ID3D11DeviceContext` and `ID3D11Texture2D` are accessed strictly under `Mutex`
-// protection after enabling `ID3D11Multithread::SetMultithreadProtected(true)` on the device.
+// protection, and cross-thread access from the keepalive thread is only permitted once
+// `ID3D11Multithread::SetMultithreadProtected(true)` is confirmed active on the context.
 unsafe impl Send for StagingPipeline {}
 
 impl Default for StagingPipeline {
@@ -204,8 +350,10 @@ impl Default for StagingPipeline {
             height: 0,
             format: DXGI_FORMAT(0),
             write_idx: 0,
+            next_seq: 0,
             pending: None,
             scratch_i420: None,
+            multithread_checked: false,
             multithread_enabled: false,
         }
     }
@@ -215,13 +363,20 @@ impl StagingPipeline {
     fn clear(&mut self) {
         self.pending = None;
         self.write_idx = 0;
+        self.next_seq = 0;
         self.slots.clear();
         self.context = None;
         self.width = 0;
         self.height = 0;
         self.format = DXGI_FORMAT(0);
         self.scratch_i420 = None;
+        self.multithread_checked = false;
         self.multithread_enabled = false;
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
     }
 
     fn ensure_ring(
@@ -232,13 +387,20 @@ impl StagingPipeline {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<()> {
-        if !self.multithread_enabled {
-            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        if !self.multithread_checked {
+            // Per Direct3D 11 spec, ID3D11Multithread is exposed on ID3D11DeviceContext
+            // (with ID3D11Device as a secondary fallback). Only enable cross-thread pipelined
+            // flushing when multithread protection is actually confirmed enabled.
+            let mt = context
+                .cast::<ID3D11Multithread>()
+                .or_else(|_| device.cast::<ID3D11Multithread>());
+            if let Ok(mt) = mt {
                 unsafe {
                     let _ = mt.SetMultithreadProtected(true);
+                    self.multithread_enabled = mt.GetMultithreadProtected().as_bool();
                 }
             }
-            self.multithread_enabled = true;
+            self.multithread_checked = true;
         }
 
         if self.slots.len() == STAGING_RING_LEN
@@ -404,23 +566,39 @@ fn convert_bgra_to_i420(
 #[derive(Clone)]
 pub(crate) struct SharedStagingPipeline {
     inner: Arc<Mutex<StagingPipeline>>,
-    has_pending: Arc<AtomicBool>,
+    /// Epoch ms (`>= 1`) when the current pending slot was copied, or `0` when no slot is pending.
+    /// Allows the keepalive thread to check staleness lock-free without contending with WGC.
+    pending_copied_epoch_ms: Arc<AtomicU64>,
+    keepalive_signal: Arc<KeepaliveSignal>,
 }
 
 impl SharedStagingPipeline {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(keepalive_signal: Arc<KeepaliveSignal>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StagingPipeline::default())),
-            has_pending: Arc::new(AtomicBool::new(false)),
+            pending_copied_epoch_ms: Arc::new(AtomicU64::new(0)),
+            keepalive_signal,
         }
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
-        self.has_pending.load(Ordering::Relaxed)
+    /// Lock-free check returning `None` if no slot is pending, `Some(Duration::ZERO)` if the
+    /// pending slot has aged at least `stale_after`, or `Some(remaining)` to sleep until stale.
+    pub(crate) fn pending_remaining(&self, now_ms: u64, stale_after: Duration) -> Option<Duration> {
+        let copied_ms = self.pending_copied_epoch_ms.load(Ordering::Acquire);
+        if copied_ms == 0 {
+            return None;
+        }
+        let stale_ms = stale_after.as_millis() as u64;
+        let elapsed_ms = now_ms.saturating_sub(copied_ms);
+        if elapsed_ms >= stale_ms {
+            Some(Duration::ZERO)
+        } else {
+            Some(Duration::from_millis(stale_ms - elapsed_ms))
+        }
     }
 
     pub(crate) fn clear(&self) {
-        self.has_pending.store(false, Ordering::SeqCst);
+        self.pending_copied_epoch_ms.store(0, Ordering::SeqCst);
         if let Ok(mut guard) = self.inner.lock() {
             guard.clear();
         }
@@ -435,24 +613,28 @@ impl SharedStagingPipeline {
         source: &NativeVideoSource,
         limits: &CaptureLimits,
         metrics: &CaptureMetrics,
-        last_frame: &Mutex<Option<VideoFrame<I420Buffer>>>,
-    ) -> bool {
-        if !self.has_pending.load(Ordering::Relaxed) {
-            return false;
+        last_frame: &Mutex<LastFrameCache>,
+    ) -> FlushOutcome {
+        if self.pending_copied_epoch_ms.load(Ordering::Acquire) == 0 {
+            return FlushOutcome::Empty;
         }
         let Ok(mut pipe) = self.inner.lock() else {
-            return false;
+            return FlushOutcome::Empty;
         };
+        if !pipe.multithread_enabled {
+            return FlushOutcome::Empty;
+        }
         let Some(pending) = pipe.pending.as_ref() else {
-            self.has_pending.store(false, Ordering::Relaxed);
-            return false;
+            self.pending_copied_epoch_ms.store(0, Ordering::Release);
+            return FlushOutcome::Empty;
         };
-        if pending.copied_at.elapsed() < stale_after {
-            return false;
+        let elapsed = pending.copied_at.elapsed();
+        if elapsed < stale_after {
+            return FlushOutcome::NotReady(stale_after - elapsed);
         }
 
         let pending = pipe.pending.take().unwrap();
-        self.has_pending.store(false, Ordering::Relaxed);
+        self.pending_copied_epoch_ms.store(0, Ordering::Release);
 
         let max_w = limits.max_width.load(Ordering::Relaxed);
         let max_h = limits.max_height.load(Ordering::Relaxed);
@@ -464,34 +646,40 @@ impl SharedStagingPipeline {
             max_h,
         ) {
             Ok((final_buf, dst_w, dst_h, t_map, t_yuv)) => {
+                // Release D3D11 lock before acquiring `last_frame` (strict lock hierarchy).
                 drop(pipe);
-                let vf = VideoFrame {
-                    rotation: VideoRotation::VideoRotation0,
-                    timestamp_us: metrics.elapsed_us(),
-                    frame_metadata: None,
-                    buffer: final_buf,
+                let delivered = if let Ok(mut cached) = last_frame.lock() {
+                    cached.commit_frame(
+                        pending.seq,
+                        pending.captured_timestamp_us,
+                        final_buf,
+                        Some(source),
+                    )
+                } else {
+                    false
                 };
-                source.capture_frame(&vf);
-                if let Ok(mut cached) = last_frame.lock() {
-                    *cached = Some(vf);
+                if delivered {
+                    metrics.last_width.store(dst_w, Ordering::Relaxed);
+                    metrics.last_height.store(dst_h, Ordering::Relaxed);
+                    metrics.last_raw_width.store(pending.width, Ordering::Relaxed);
+                    metrics.last_raw_height.store(pending.height, Ordering::Relaxed);
+                    metrics
+                        .last_frame_epoch_ms
+                        .store(metrics.elapsed_ms(), Ordering::Relaxed);
+                    metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
+                    metrics
+                        .buf_total_us
+                        .fetch_add(t_map.as_micros() as u64, Ordering::Relaxed);
+                    metrics
+                        .yuv_total_us
+                        .fetch_add(t_yuv.as_micros() as u64, Ordering::Relaxed);
+                    FlushOutcome::Flushed
+                } else {
+                    // A newer WGC frame overtook this flush while converting; stale frame dropped.
+                    FlushOutcome::Empty
                 }
-                metrics.last_width.store(dst_w, Ordering::Relaxed);
-                metrics.last_height.store(dst_h, Ordering::Relaxed);
-                metrics.last_raw_width.store(pending.width, Ordering::Relaxed);
-                metrics.last_raw_height.store(pending.height, Ordering::Relaxed);
-                metrics
-                    .last_frame_epoch_ms
-                    .store(metrics.elapsed_ms(), Ordering::Relaxed);
-                metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
-                metrics
-                    .buf_total_us
-                    .fetch_add(t_map.as_micros() as u64, Ordering::Relaxed);
-                metrics
-                    .yuv_total_us
-                    .fetch_add(t_yuv.as_micros() as u64, Ordering::Relaxed);
-                true
             }
-            Err(_) => false,
+            Err(_) => FlushOutcome::Empty,
         }
     }
 }
@@ -500,7 +688,7 @@ struct HandlerFlags {
     source: NativeVideoSource,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
-    last_frame: Arc<Mutex<Option<VideoFrame<I420Buffer>>>>,
+    last_frame: Arc<Mutex<LastFrameCache>>,
     active_video_viewers: Arc<AtomicUsize>,
     staging: SharedStagingPipeline,
     intentional_stop: Arc<AtomicBool>,
@@ -511,7 +699,7 @@ struct RibbitFrameHandler {
     source: NativeVideoSource,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
-    last_frame: Arc<Mutex<Option<VideoFrame<I420Buffer>>>>,
+    last_frame: Arc<Mutex<LastFrameCache>>,
     active_video_viewers: Arc<AtomicUsize>,
     staging: SharedStagingPipeline,
     intentional_stop: Arc<AtomicBool>,
@@ -594,11 +782,23 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
 
         let max_w = self.limits.max_width.load(Ordering::Relaxed);
         let max_h = self.limits.max_height.load(Ordering::Relaxed);
-        let synchronous_readback = is_idle_refresh || !self.primed_source;
+        let force_sync = is_idle_refresh || !self.primed_source;
+        let captured_us = self.metrics.elapsed_us();
+        let captured_epoch_ms = self.metrics.elapsed_ms().max(1);
 
-        let readback_outcome: windows::core::Result<
-            Option<(I420Buffer, u32, u32, Duration, Duration)>,
-        > = (|| {
+        struct ConvertedFrame {
+            buffer: I420Buffer,
+            dst_w: u32,
+            dst_h: u32,
+            raw_w: u32,
+            raw_h: u32,
+            seq: u64,
+            timestamp_us: i64,
+            t_buf: Duration,
+            t_yuv: Duration,
+        }
+
+        let readback_outcome: windows::core::Result<Option<ConvertedFrame>> = (|| {
             let Ok(mut pipe) = self.staging.inner.lock() else {
                 return Ok(None);
             };
@@ -610,24 +810,47 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
                 frame.desc().Format,
             )?;
 
+            // Only leave a pending slot for cross-thread keepalive flushing when ID3D11Multithread
+            // protection is confirmed active on the immediate context.
+            let synchronous_readback = force_sync || !pipe.multithread_enabled;
             let write_idx = pipe.write_idx;
+            let seq = pipe.alloc_seq();
+
             let t_copy_start = Instant::now();
             unsafe {
                 frame
                     .device_context()
                     .CopyResource(&pipe.slots[write_idx], frame.as_raw_texture());
+                if !synchronous_readback {
+                    // WGC's standalone D3D11 device has no Present() call to flush queued commands.
+                    // Flush once per pipelined frame so the GPU DMA transfer starts immediately
+                    // rather than stalling inside the next frame's Map().
+                    frame.device_context().Flush();
+                }
             }
             let t_copy = t_copy_start.elapsed();
 
             if synchronous_readback {
-                // Single-frame prime or 1 fps idle refresh: read back immediately with no
-                // pending slot so `last_frame` is updated right away.
+                // Single-frame prime, 1 fps idle refresh, or non-multithread fallback:
+                // read back immediately with no pending slot so `last_frame` updates right away.
                 pipe.pending = None;
-                self.staging.has_pending.store(false, Ordering::Relaxed);
+                self.staging
+                    .pending_copied_epoch_ms
+                    .store(0, Ordering::Release);
                 pipe.write_idx = (write_idx + 1) % STAGING_RING_LEN;
                 let (buf, dst_w, dst_h, t_map, t_yuv) =
                     pipe.readback_and_convert(write_idx, w, h, max_w, max_h)?;
-                Ok(Some((buf, dst_w, dst_h, t_copy + t_map, t_yuv)))
+                Ok(Some(ConvertedFrame {
+                    buffer: buf,
+                    dst_w,
+                    dst_h,
+                    raw_w: w,
+                    raw_h: h,
+                    seq,
+                    timestamp_us: captured_us,
+                    t_buf: t_copy + t_map,
+                    t_yuv,
+                }))
             } else {
                 // Pipelined 2-slot ring (#6): read back the *previous* slot (already completed
                 // by the GPU one frame ago) while this frame's CopyResource runs asynchronously.
@@ -635,9 +858,19 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
                     slot_idx: write_idx,
                     width: w,
                     height: h,
+                    seq,
+                    captured_timestamp_us: captured_us,
                     copied_at: now,
                 });
-                self.staging.has_pending.store(true, Ordering::Relaxed);
+                let prev_epoch = self
+                    .staging
+                    .pending_copied_epoch_ms
+                    .swap(captured_epoch_ms, Ordering::Release);
+                if prev_epoch == 0 {
+                    // Transitioned idle -> pending: wake keepalive immediately so a single click
+                    // or keystroke flushes after 40 ms instead of waiting up to 500 ms.
+                    self.staging.keepalive_signal.notify();
+                }
                 pipe.write_idx = (write_idx + 1) % STAGING_RING_LEN;
 
                 if let Some(prev_slot) = prev {
@@ -648,14 +881,24 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
                         max_w,
                         max_h,
                     )?;
-                    Ok(Some((buf, dst_w, dst_h, t_copy + t_map, t_yuv)))
+                    Ok(Some(ConvertedFrame {
+                        buffer: buf,
+                        dst_w,
+                        dst_h,
+                        raw_w: prev_slot.width,
+                        raw_h: prev_slot.height,
+                        seq: prev_slot.seq,
+                        timestamp_us: prev_slot.captured_timestamp_us,
+                        t_buf: t_copy + t_map,
+                        t_yuv,
+                    }))
                 } else {
                     Ok(None)
                 }
             }
         })();
 
-        let (final_buf, dst_w, dst_h, t_buf, t_yuv) = match readback_outcome {
+        let converted = match readback_outcome {
             Ok(Some(res)) => {
                 self.consecutive_errors = 0;
                 res
@@ -679,35 +922,44 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
             }
         };
 
-        let vf = VideoFrame {
-            rotation: VideoRotation::VideoRotation0,
-            timestamp_us: self.metrics.elapsed_us(),
-            frame_metadata: None,
-            buffer: final_buf,
+        let should_push = !is_idle_refresh || !self.primed_source;
+        let delivered = if let Ok(mut cached) = self.last_frame.lock() {
+            cached.commit_frame(
+                converted.seq,
+                converted.timestamp_us,
+                converted.buffer,
+                should_push.then_some(&self.source),
+            )
+        } else {
+            false
         };
-        if !is_idle_refresh || !self.primed_source {
-            self.source.capture_frame(&vf);
-            self.primed_source = true;
+        if delivered {
+            if should_push {
+                self.primed_source = true;
+            }
+            self.metrics
+                .last_width
+                .store(converted.dst_w, Ordering::Relaxed);
+            self.metrics
+                .last_height
+                .store(converted.dst_h, Ordering::Relaxed);
+            self.metrics
+                .last_raw_width
+                .store(converted.raw_w, Ordering::Relaxed);
+            self.metrics
+                .last_raw_height
+                .store(converted.raw_h, Ordering::Relaxed);
+            self.metrics
+                .last_frame_epoch_ms
+                .store(self.metrics.elapsed_ms(), Ordering::Relaxed);
+            self.metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .buf_total_us
+                .fetch_add(converted.t_buf.as_micros() as u64, Ordering::Relaxed);
+            self.metrics
+                .yuv_total_us
+                .fetch_add(converted.t_yuv.as_micros() as u64, Ordering::Relaxed);
         }
-
-        if let Ok(mut cached) = self.last_frame.lock() {
-            *cached = Some(vf);
-        }
-
-        self.metrics.last_width.store(dst_w, Ordering::Relaxed);
-        self.metrics.last_height.store(dst_h, Ordering::Relaxed);
-        self.metrics.last_raw_width.store(w, Ordering::Relaxed);
-        self.metrics.last_raw_height.store(h, Ordering::Relaxed);
-        self.metrics
-            .last_frame_epoch_ms
-            .store(self.metrics.elapsed_ms(), Ordering::Relaxed);
-        self.metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
-        self.metrics
-            .buf_total_us
-            .fetch_add(t_buf.as_micros() as u64, Ordering::Relaxed);
-        self.metrics
-            .yuv_total_us
-            .fetch_add(t_yuv.as_micros() as u64, Ordering::Relaxed);
 
         Ok(())
     }
@@ -767,7 +1019,7 @@ impl CaptureSession {
         source: NativeVideoSource,
         limits: CaptureLimits,
         metrics: CaptureMetrics,
-        last_frame: Arc<Mutex<Option<VideoFrame<I420Buffer>>>>,
+        last_frame: Arc<Mutex<LastFrameCache>>,
         active_video_viewers: Arc<AtomicUsize>,
         staging: SharedStagingPipeline,
         on_closed: OnClosedCallback,
@@ -895,5 +1147,52 @@ mod tests {
         assert_eq!((w3, h3), (4, 4));
         assert_eq!(out3.width(), 4);
         assert!(scratch.is_none());
+    }
+
+    #[test]
+    fn last_frame_cache_rejects_out_of_order_frames_and_keeps_timestamps_monotonic() {
+        let mut cache = LastFrameCache::default();
+
+        // Newer frame seq=2 delivered first at ts=2000.
+        assert!(cache.commit_frame(2, 2000, I420Buffer::new(4, 4), None));
+        assert_eq!(cache.last_seq, 2);
+        assert_eq!(cache.last_timestamp_us, 2000);
+        assert_eq!(cache.frame.as_ref().unwrap().buffer.width(), 4);
+
+        // Stale frame seq=1 completing late (even with a larger wall timestamp) MUST be dropped.
+        assert!(!cache.commit_frame(1, 5000, I420Buffer::new(2, 2), None));
+        assert_eq!(cache.last_seq, 2);
+        assert_eq!(cache.last_timestamp_us, 2000);
+        assert_eq!(cache.frame.as_ref().unwrap().buffer.width(), 4);
+
+        // Next newer frame seq=3 with non-increasing timestamp clamps monotonically to 2001.
+        assert!(cache.commit_frame(3, 1500, I420Buffer::new(6, 6), None));
+        assert_eq!(cache.last_seq, 3);
+        assert_eq!(cache.last_timestamp_us, 2001);
+        assert_eq!(cache.frame.as_ref().unwrap().buffer.width(), 6);
+    }
+
+    #[test]
+    fn keepalive_signal_wakes_immediately_without_missed_notifications() {
+        let signal = KeepaliveSignal::new();
+
+        // Notify BEFORE wait_until_or_notified with prior generation -> must return immediately.
+        let gen_before = signal.generation();
+        signal.notify();
+        let t0 = Instant::now();
+        assert!(!signal.wait_until_or_notified(gen_before, Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // stop() interrupts an active wait immediately and returns true.
+        let sig_stop = Arc::clone(&signal);
+        let gen_stop = signal.generation();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            sig_stop.stop();
+        });
+        let t1 = Instant::now();
+        assert!(signal.wait_until_or_notified(gen_stop, Duration::from_secs(5)));
+        assert!(t1.elapsed() < Duration::from_secs(1));
+        stopper.join().unwrap();
     }
 }
