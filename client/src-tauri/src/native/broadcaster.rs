@@ -204,6 +204,7 @@ struct ViewerSlot {
 }
 
 struct BroadcastSession {
+    session_id: u64,
     source_id: String,
     source_kind: CaptureSourceKind,
     source_title: String,
@@ -498,6 +499,7 @@ pub struct NativeBroadcaster {
     factory: Option<PeerConnectionFactory>,
     session: Option<BroadcastSession>,
     event_sink: Option<EventSink>,
+    next_session_id: u64,
 }
 
 impl Default for NativeBroadcaster {
@@ -506,6 +508,7 @@ impl Default for NativeBroadcaster {
             factory: None,
             session: None,
             event_sink: None,
+            next_session_id: 1,
         }
     }
 }
@@ -519,6 +522,7 @@ impl Drop for NativeBroadcaster {
 }
 
 pub(crate) struct StatsHeader {
+    session_id: u64,
     source_title: String,
     capture_width: u32,
     capture_height: u32,
@@ -596,6 +600,25 @@ async fn sample_single_viewer_stats(viewer_id: String, pc: PeerConnection) -> Ra
         rtt_ms,
         quality_limitation: quality_lim,
     }
+}
+
+fn compute_viewer_bitrate_delta(
+    bytes_sent: u64,
+    sampled_at: Instant,
+    last_bytes_sent: &mut u64,
+    last_stats_at: &mut Instant,
+) -> u32 {
+    let Some(elapsed) = sampled_at.checked_duration_since(*last_stats_at) else {
+        // Ignore out-of-order stats sample so byte/time baselines never roll backward.
+        return 0;
+    };
+    let dt = elapsed.as_secs_f64().max(0.001);
+    let db = bytes_sent.saturating_sub(*last_bytes_sent);
+    if bytes_sent >= *last_bytes_sent {
+        *last_bytes_sent = bytes_sent;
+    }
+    *last_stats_at = sampled_at;
+    ((db as f64 * 8.0) / dt / 1000.0).round() as u32
 }
 
 /// Queries `pc.get_stats()` concurrently across all viewers without holding the broadcaster lock.
@@ -851,7 +874,11 @@ impl NativeBroadcaster {
             })
             .ok();
 
+        let session_id = self.next_session_id;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+
         let mut session = BroadcastSession {
+            session_id,
             source_id: opts.source_id.clone(),
             source_kind: target.kind(),
             source_title: target.title().to_string(),
@@ -943,6 +970,8 @@ impl NativeBroadcaster {
         if let Some(old_cap) = session.video_capture.take() {
             old_cap.stop();
         }
+        session.metrics.last_width.store(0, Ordering::Relaxed);
+        session.metrics.last_height.store(0, Ordering::Relaxed);
         if let Ok(mut cached) = session.last_frame.lock() {
             *cached = None;
         }
@@ -1429,6 +1458,7 @@ impl NativeBroadcaster {
         session.last_stats_sample_at = now;
 
         let header = StatsHeader {
+            session_id: session.session_id,
             source_title: session.source_title.clone(),
             capture_width: session.metrics.last_width.load(Ordering::Relaxed),
             capture_height: session.metrics.last_height.load(Ordering::Relaxed),
@@ -1456,6 +1486,9 @@ impl NativeBroadcaster {
         let Some(session) = self.session.as_mut() else {
             return NativeBroadcastStats::inactive();
         };
+        if session.session_id != header.session_id {
+            return NativeBroadcastStats::inactive();
+        }
 
         raw_viewers.sort_by(|a, b| a.viewer_id.cmp(&b.viewer_id));
 
@@ -1470,15 +1503,12 @@ impl NativeBroadcaster {
             };
 
             let bitrate_kbps = if let Some(bytes_sent) = raw.bytes_sent {
-                let dt = raw
-                    .sampled_at
-                    .duration_since(slot.last_stats_at)
-                    .as_secs_f64()
-                    .max(0.001);
-                let db = bytes_sent.saturating_sub(slot.last_bytes_sent);
-                slot.last_bytes_sent = bytes_sent;
-                slot.last_stats_at = raw.sampled_at;
-                ((db as f64 * 8.0) / dt / 1000.0).round() as u32
+                compute_viewer_bitrate_delta(
+                    bytes_sent,
+                    raw.sampled_at,
+                    &mut slot.last_bytes_sent,
+                    &mut slot.last_stats_at,
+                )
             } else {
                 0
             };
@@ -1830,5 +1860,30 @@ mod tests {
         assert!(ctrl.wait_until(t1 + Duration::from_secs(5)));
         assert!(t1.elapsed() < Duration::from_secs(1));
         stop_thread.join().unwrap();
+    }
+
+    #[test]
+    fn viewer_bitrate_delta_ignores_out_of_order_samples() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let t2 = t0 + Duration::from_secs(4);
+        let mut last_bytes = 0u64;
+        let mut last_at = t0;
+
+        // 500_000 bytes in 4s = 1_000 kbps
+        assert_eq!(
+            compute_viewer_bitrate_delta(500_000, t2, &mut last_bytes, &mut last_at),
+            1000
+        );
+        assert_eq!(last_bytes, 500_000);
+        assert_eq!(last_at, t2);
+
+        // Older sample arriving out of order must NOT roll baselines backward.
+        assert_eq!(
+            compute_viewer_bitrate_delta(200_000, t1, &mut last_bytes, &mut last_at),
+            0
+        );
+        assert_eq!(last_bytes, 500_000);
+        assert_eq!(last_at, t2);
     }
 }

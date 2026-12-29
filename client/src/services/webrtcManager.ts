@@ -232,6 +232,8 @@ export class WebRTCManager {
   private nativeStatsTimer: number | null = null;
   private nativeStatsVisibilityHandler: (() => void) | null = null;
   private nativeStatsFetchedIdle = false;
+  private nativeStatsInFlight = false;
+  private nativeStatsPendingForce = false;
 
   // Viewer state
   private watchingBroadcasterId: string | null = null;
@@ -327,19 +329,35 @@ export class WebRTCManager {
       this.stopNativeStatsPolling();
       return;
     }
+    if (this.nativeStatsInFlight) {
+      if (force) {
+        this.nativeStatsPendingForce = true;
+      }
+      return;
+    }
     if (!force && typeof document !== 'undefined' && document.hidden) {
       return;
     }
     if (!force && this.nativeViewerCount === 0 && this.nativeStatsFetchedIdle) {
       return;
     }
+    this.nativeStatsInFlight = true;
     try {
       const stats = await getNativeBroadcastStats();
       if (!this.nativeActive) return;
-      this.nativeStatsFetchedIdle = stats.viewerCount === 0;
+      // Only latch idle stats once the first WGC frame has reported real capture dimensions,
+      // otherwise the sidebar stays stuck at 0x0 ("Capturing · Standby") until a viewer joins.
+      this.nativeStatsFetchedIdle =
+        stats.viewerCount === 0 && stats.captureWidth > 0 && stats.captureHeight > 0;
       this.callbacks.onBroadcastStatsChange?.(stats.isActive ? stats : null);
     } catch {
       // Ignore transient stats polling errors while stopping
+    } finally {
+      this.nativeStatsInFlight = false;
+      if (this.nativeStatsPendingForce && this.nativeActive) {
+        this.nativeStatsPendingForce = false;
+        void this.pollNativeBroadcastStats(true);
+      }
     }
   }
 
@@ -391,6 +409,7 @@ export class WebRTCManager {
       this.nativeStatsVisibilityHandler = null;
     }
     this.nativeStatsFetchedIdle = false;
+    this.nativeStatsPendingForce = false;
     this.callbacks.onBroadcastStatsChange?.(null);
   }
 
@@ -579,7 +598,9 @@ export class WebRTCManager {
     try {
       await invokeUpdateNativeQuality(options);
       this.nativeStatsFetchedIdle = false;
-      void this.pollNativeBroadcastStats(true);
+      if (this.nativeViewerCount > 0) {
+        void this.pollNativeBroadcastStats(true);
+      }
     } catch (err) {
       console.warn('[Ribbit Live] updateNativeQuality failed:', err);
     }
