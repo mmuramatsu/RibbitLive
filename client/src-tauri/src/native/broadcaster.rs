@@ -32,9 +32,11 @@ use libwebrtc::MediaType;
 use crate::audio::{self, CaptureHandle as AudioCaptureHandle, LoopbackTarget};
 
 use super::capture::{
-    compute_scaled_dimensions, CaptureLimits, CaptureMetrics, CaptureSession, FlushOutcome,
+    compute_light_tier_dimensions, compute_scaled_dimensions, CaptureLimits, CaptureMetrics,
+    CapturePipeline, CaptureSession, FlushOutcome, HwCaptureCoordinator, HwVideoTier,
     KeepaliveSignal, LastFrameCache, SharedStagingPipeline, PENDING_FLUSH_DELAY,
 };
+use super::hw_encoder::probe_hw_h264_encoder;
 use super::signaling::{
     enhance_opus_sdp, CaptureSourceKind, NativeAudioChoice, NativeAudioStatus,
     NativeBroadcastStats, NativeChangeSourceOptions, NativeIceCandidateDto, NativeIceServer,
@@ -163,8 +165,67 @@ struct ViewerSlot {
     requested_max_width: Option<u32>,
     requested_max_height: Option<u32>,
     applied_scale: f64,
+    tier: HwVideoTier,
+    bwe_demoted: bool,
+    low_bwe_streak: u8,
+    high_bwe_streak: u8,
+    last_tier_switch_at: Instant,
+    promote_cooldown_secs: u64,
     last_bytes_sent: u64,
     last_stats_at: Instant,
+}
+
+enum BroadcastVideoPipeline {
+    Raw {
+        video_source: NativeVideoSource,
+        video_track: RtcVideoTrack,
+        staging_pipeline: SharedStagingPipeline,
+        last_frame: Arc<StdMutex<LastFrameCache>>,
+    },
+    HwEncoded {
+        full_track: RtcVideoTrack,
+        light_track: RtcVideoTrack,
+        coordinator: Arc<HwCaptureCoordinator>,
+    },
+}
+
+impl BroadcastVideoPipeline {
+    fn is_hw_encoded(&self) -> bool {
+        matches!(self, Self::HwEncoded { .. })
+    }
+
+    fn capture_pipeline(&self, active_video_viewers: &Arc<AtomicUsize>) -> CapturePipeline {
+        match self {
+            Self::Raw {
+                video_source,
+                staging_pipeline,
+                last_frame,
+                ..
+            } => CapturePipeline::Raw {
+                source: video_source.clone(),
+                last_frame: Arc::clone(last_frame),
+                active_video_viewers: Arc::clone(active_video_viewers),
+                staging: staging_pipeline.clone(),
+            },
+            Self::HwEncoded { coordinator, .. } => {
+                CapturePipeline::HwEncoded(Arc::clone(coordinator))
+            }
+        }
+    }
+
+    fn track_for_tier(&self, tier: HwVideoTier) -> RtcVideoTrack {
+        match self {
+            Self::Raw { video_track, .. } => video_track.clone(),
+            Self::HwEncoded {
+                full_track,
+                light_track,
+                ..
+            } => match tier {
+                HwVideoTier::Full => full_track.clone(),
+                HwVideoTier::Light => light_track.clone(),
+            },
+        }
+    }
 }
 
 struct BroadcastSession {
@@ -176,8 +237,7 @@ struct BroadcastSession {
     source_pid: Option<u32>,
     source_width: u32,
     source_height: u32,
-    video_source: NativeVideoSource,
-    video_track: RtcVideoTrack,
+    video_pipeline: BroadcastVideoPipeline,
     audio_track: RtcAudioTrack,
     audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>>,
     audio_pacer_ctrl: Arc<AudioPacerControl>,
@@ -187,10 +247,8 @@ struct BroadcastSession {
     has_audio: bool,
     audio_label: Option<String>,
     video_capture: Option<CaptureSession>,
-    staging_pipeline: SharedStagingPipeline,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
-    last_frame: Arc<StdMutex<LastFrameCache>>,
     keepalive_signal: Arc<KeepaliveSignal>,
     keepalive_thread: Option<StdJoinHandle<()>>,
     viewer_count_atomic: Arc<AtomicUsize>,
@@ -312,18 +370,32 @@ fn resolve_preferred_video_mime(
     }
 }
 
-fn select_preferred_video_codecs(
+fn should_attempt_hw_single_encode(requested_codec: Option<&str>) -> bool {
+    match requested_codec
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("auto") | Some("h264") => true,
+        _ => false,
+    }
+}
+
+fn select_preferred_video_codecs_for_mode(
     factory: &PeerConnectionFactory,
     requested_codec: Option<&str>,
+    hw_preencoded_h264: bool,
 ) -> Vec<RtpCodecCapability> {
     let caps = factory.get_rtp_sender_capabilities(MediaType::Video);
     if caps.codecs.is_empty() {
         return Vec::new();
     }
 
-    let hw_codecs = factory.video_encoder_codecs(VideoEncoderBackend::Hardware);
-    let preferred_mime =
-        resolve_preferred_video_mime(requested_codec, hw_codecs.contains(&VideoCodec::H264));
+    let preferred_mime = if hw_preencoded_h264 {
+        "video/h264"
+    } else {
+        let hw_codecs = factory.video_encoder_codecs(VideoEncoderBackend::Hardware);
+        resolve_preferred_video_mime(requested_codec, hw_codecs.contains(&VideoCodec::H264))
+    };
 
     let mut primary = Vec::new();
     let mut rest = Vec::new();
@@ -333,6 +405,29 @@ fn select_preferred_video_codecs(
         } else {
             rest.push(codec);
         }
+    }
+
+    if preferred_mime.eq_ignore_ascii_case("video/h264") && primary.len() > 1 {
+        // Prefer Constrained Baseline (42e0xx) + packetization-mode=1 first for universal
+        // browser interoperability and exact alignment with libwebrtc's PassthroughVideoEncoder.
+        primary.sort_by_key(|codec| {
+            let fmtp = codec
+                .sdp_fmtp_line
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_cb = fmtp.contains("profile-level-id=42e0");
+            let is_base = fmtp.contains("profile-level-id=4200");
+            let is_mode1 = fmtp.contains("packetization-mode=1");
+            match (is_cb, is_base, is_mode1) {
+                (true, _, true) => 0u8,
+                (false, true, true) => 1,
+                (true, _, false) => 2,
+                (false, true, false) => 3,
+                (_, _, true) => 4,
+                _ => 5,
+            }
+        });
     }
 
     if primary.is_empty() {
@@ -438,14 +533,137 @@ fn current_capture_output_dims(session: &BroadcastSession) -> (u32, u32) {
     )
 }
 
+/// Upper bitrate cap for the Light GPU tier (e.g., 6 Mbps Full -> 2.0 Mbps Light).
+pub(crate) fn compute_light_tier_cap_kbps(full_bitrate_kbps: u32) -> u32 {
+    (full_bitrate_kbps / 3).clamp(800, 2500)
+}
+
+/// Returns `true` when a viewer's physical viewport is small enough that the Light GPU tier
+/// (<= 720p30) delivers crisp text while saving encoder work and upload bandwidth.
+pub(crate) fn should_use_light_for_viewport(
+    cap_w: u32,
+    cap_h: u32,
+    req_w: Option<u32>,
+    req_h: Option<u32>,
+) -> bool {
+    compute_viewer_scale_down(cap_w, cap_h, req_w, req_h) >= 1.5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BweTierAction {
+    Keep,
+    DemoteToLight,
+    PromoteToFull,
+}
+
+/// Pure hysteresis decision for automatic Full <-> Light BWE tier routing so one slow viewer
+/// moves to the Light GPU tier without dragging down healthy Full-tier viewers, and never flaps.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_bwe_tier_step(
+    current_tier: HwVideoTier,
+    bwe_demoted: bool,
+    viewport_wants_light: bool,
+    quality_limitation: &str,
+    target_bitrate_kbps: u32,
+    full_bitrate_kbps: u32,
+    light_target_kbps: u32,
+    light_cap_kbps: u32,
+    since_last_switch: Duration,
+    promote_cooldown_secs: u64,
+    low_bwe_streak: &mut u8,
+    high_bwe_streak: &mut u8,
+) -> BweTierAction {
+    match current_tier {
+        HwVideoTier::Full => {
+            *high_bwe_streak = 0;
+            let low_bwe = quality_limitation == "bandwidth"
+                || (target_bitrate_kbps > 0
+                    && target_bitrate_kbps < (full_bitrate_kbps.saturating_mul(55) / 100));
+            if low_bwe {
+                *low_bwe_streak = low_bwe_streak.saturating_add(1);
+                if *low_bwe_streak >= 2 {
+                    *low_bwe_streak = 0;
+                    return BweTierAction::DemoteToLight;
+                }
+            } else {
+                *low_bwe_streak = 0;
+            }
+            BweTierAction::Keep
+        }
+        HwVideoTier::Light => {
+            *low_bwe_streak = 0;
+            if !bwe_demoted || viewport_wants_light {
+                *high_bwe_streak = 0;
+                return BweTierAction::Keep;
+            }
+            let promote_threshold =
+                (light_target_kbps.saturating_mul(110) / 100).max(light_cap_kbps * 90 / 100);
+            let healthy = quality_limitation == "none"
+                && target_bitrate_kbps >= promote_threshold
+                && since_last_switch >= Duration::from_secs(promote_cooldown_secs);
+            if healthy {
+                *high_bwe_streak = high_bwe_streak.saturating_add(1);
+                if *high_bwe_streak >= 3 {
+                    *high_bwe_streak = 0;
+                    return BweTierAction::PromoteToFull;
+                }
+            } else {
+                *high_bwe_streak = 0;
+            }
+            BweTierAction::Keep
+        }
+    }
+}
+
 fn sync_active_video_viewers(session: &BroadcastSession) {
-    let visible_count = session.viewers.values().filter(|s| s.visible).count();
+    let mut full_visible = 0usize;
+    let mut light_visible = 0usize;
+    for slot in session.viewers.values() {
+        if !slot.visible {
+            continue;
+        }
+        match slot.tier {
+            HwVideoTier::Full => full_visible += 1,
+            HwVideoTier::Light => light_visible += 1,
+        }
+    }
+    let visible_count = full_visible + light_visible;
     let prev = session
         .active_video_viewers_atomic
         .swap(visible_count, Ordering::SeqCst);
-    if prev == 0 && visible_count > 0 {
-        // Wake keepalive immediately in case a pending staging frame was waiting during standby.
-        session.keepalive_signal.notify();
+
+    match &session.video_pipeline {
+        BroadcastVideoPipeline::Raw { .. } => {
+            if prev == 0 && visible_count > 0 {
+                // Wake keepalive immediately in case a pending staging frame was waiting during standby.
+                session.keepalive_signal.notify();
+            }
+        }
+        BroadcastVideoPipeline::HwEncoded { coordinator, .. } => {
+            coordinator.set_tier_viewers(full_visible, light_visible);
+        }
+    }
+}
+
+fn switch_viewer_hw_tier(
+    video_pipeline: &BroadcastVideoPipeline,
+    slot: &mut ViewerSlot,
+    next_tier: HwVideoTier,
+) -> bool {
+    if slot.tier == next_tier {
+        return false;
+    }
+    let BroadcastVideoPipeline::HwEncoded { coordinator, .. } = video_pipeline else {
+        return false;
+    };
+    let next_track = MediaStreamTrack::Video(video_pipeline.track_for_tier(next_tier));
+    if slot.video_sender.set_track(Some(next_track)).is_ok() {
+        slot.tier = next_tier;
+        slot.last_tier_switch_at = Instant::now();
+        coordinator.request_keyframe(next_tier);
+        true
+    } else {
+        false
     }
 }
 
@@ -670,14 +888,11 @@ impl NativeBroadcaster {
         let (init_w, init_h) =
             compute_scaled_dimensions(src_w.max(64), src_h.max(64), opts.max_width, opts.max_height);
 
-        let video_source = NativeVideoSource::new(
-            VideoResolution {
-                width: init_w,
-                height: init_h,
-            },
-            true, // is_screencast
-        );
-        let video_track = factory.create_video_track("ribbit-live-native-video", video_source.clone());
+        let hw_probe = if should_attempt_hw_single_encode(opts.codec.as_deref()) {
+            probe_hw_h264_encoder()
+        } else {
+            None
+        };
 
         // Use queue_size_ms = 0 (direct synchronous 10 ms fast path). This avoids both
         // extra C++ double-buffering latency and webrtc-sys's InternalSource RepeatingTask
@@ -774,12 +989,57 @@ impl NativeBroadcaster {
 
         let limits = CaptureLimits::new(opts.max_width, opts.max_height, max_fps);
         let metrics = CaptureMetrics::new();
-        let last_frame: Arc<StdMutex<LastFrameCache>> =
-            Arc::new(StdMutex::new(LastFrameCache::default()));
         let viewer_count_atomic = Arc::new(AtomicUsize::new(0));
         let active_video_viewers_atomic = Arc::new(AtomicUsize::new(0));
         let keepalive_signal = KeepaliveSignal::new();
-        let staging_pipeline = SharedStagingPipeline::new(Arc::clone(&keepalive_signal));
+
+        let video_pipeline = if let Some(probe) = hw_probe {
+            let (light_w, light_h) = compute_light_tier_dimensions(init_w, init_h);
+            let full_source = NativeVideoSource::new_encoded(VideoResolution {
+                width: init_w,
+                height: init_h,
+            });
+            let light_source = NativeVideoSource::new_encoded(VideoResolution {
+                width: light_w,
+                height: light_h,
+            });
+            let full_track =
+                factory.create_video_track("ribbit-live-hw-full", full_source.clone());
+            let light_track =
+                factory.create_video_track("ribbit-live-hw-light", light_source.clone());
+            let coordinator = HwCaptureCoordinator::new(
+                full_source,
+                light_source,
+                bitrate_kbps,
+                compute_light_tier_cap_kbps(bitrate_kbps),
+                Arc::clone(&keepalive_signal),
+                probe.short_badge,
+            );
+            BroadcastVideoPipeline::HwEncoded {
+                full_track,
+                light_track,
+                coordinator,
+            }
+        } else {
+            let video_source = NativeVideoSource::new(
+                VideoResolution {
+                    width: init_w,
+                    height: init_h,
+                },
+                true, // is_screencast
+            );
+            let video_track =
+                factory.create_video_track("ribbit-live-native-video", video_source.clone());
+            let last_frame: Arc<StdMutex<LastFrameCache>> =
+                Arc::new(StdMutex::new(LastFrameCache::default()));
+            let staging_pipeline = SharedStagingPipeline::new(Arc::clone(&keepalive_signal));
+            BroadcastVideoPipeline::Raw {
+                video_source,
+                video_track,
+                staging_pipeline,
+                last_frame,
+            }
+        };
 
         let on_closed_sink = Arc::clone(&event_sink);
         let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -790,12 +1050,9 @@ impl NativeBroadcaster {
 
         let video_capture = match CaptureSession::start(
             &target,
-            video_source.clone(),
+            video_pipeline.capture_pipeline(&active_video_viewers_atomic),
             limits.clone(),
             metrics.clone(),
-            Arc::clone(&last_frame),
-            Arc::clone(&active_video_viewers_atomic),
-            staging_pipeline.clone(),
             on_closed,
         ) {
             Ok(cap) => cap,
@@ -806,81 +1063,118 @@ impl NativeBroadcaster {
             }
         };
 
-        // Static-screen keepalive & staging-ring tail flush:
-        // - Woken immediately via `KeepaliveSignal` when a frame enters the pending staging slot,
-        //   then sleeps the exact remaining time up to 40 ms so clicks/scrolls flush promptly.
-        // - Checks pending age lock-free during active motion (zero mutex contention with WGC).
-        // - If WGC has no pixel changes and no pending frame for >= 500 ms while visible viewers
-        //   are connected, re-pushes the latest I420 frame (zero-copy) for fast late-join recovery.
-        let ka_signal = Arc::clone(&keepalive_signal);
-        let ka_viewers = Arc::clone(&active_video_viewers_atomic);
-        let ka_limits = limits.clone();
-        let ka_metrics = metrics.clone();
-        let ka_last_frame = Arc::clone(&last_frame);
-        let ka_source = video_source.clone();
-        let ka_staging = staging_pipeline.clone();
-        let keepalive_thread = thread::Builder::new()
-            .name("ribbit-live-video-keepalive".to_string())
-            .spawn(move || {
-                let mut last_keepalive_at = Instant::now();
-                loop {
-                    let gen_before = ka_signal.generation();
-                    let active_viewers = ka_viewers.load(Ordering::Relaxed);
-                    let now_ms = ka_metrics.elapsed_ms();
-
-                    let wait = if active_viewers > 0 {
-                        if let Some(rem) = ka_staging.pending_remaining(now_ms, PENDING_FLUSH_DELAY)
-                        {
-                            if rem.is_zero() {
-                                match ka_staging.flush_if_stale(
-                                    PENDING_FLUSH_DELAY,
-                                    &ka_source,
-                                    &ka_limits,
-                                    &ka_metrics,
-                                    &ka_last_frame,
-                                ) {
-                                    FlushOutcome::Flushed => {
-                                        last_keepalive_at = Instant::now();
-                                        continue;
-                                    }
-                                    FlushOutcome::Empty => continue,
-                                    FlushOutcome::NotReady(still_rem) => {
-                                        still_rem.max(Duration::from_millis(1))
-                                    }
-                                }
-                            } else {
-                                rem
-                            }
+        let keepalive_thread = match &video_pipeline {
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => {
+                let ka_signal = Arc::clone(&keepalive_signal);
+                let ka_viewers = Arc::clone(&active_video_viewers_atomic);
+                let ka_limits = limits.clone();
+                let ka_metrics = metrics.clone();
+                let ka_hw = Arc::clone(coordinator);
+                thread::Builder::new()
+                    .name("ribbit-live-hw-keepalive".to_string())
+                    .spawn(move || loop {
+                        let gen_before = ka_signal.generation();
+                        ka_hw.service_keepalive(&ka_limits, &ka_metrics);
+                        let wait = if ka_viewers.load(Ordering::Relaxed) > 0 {
+                            Duration::from_millis(100)
                         } else {
-                            let last_ms = ka_metrics.last_frame_epoch_ms.load(Ordering::Relaxed);
-                            let since_capture_ms = now_ms.saturating_sub(last_ms);
-                            if last_ms > 0
-                                && since_capture_ms >= 500
-                                && last_keepalive_at.elapsed() >= Duration::from_millis(500)
-                            {
-                                if let Ok(mut guard) = ka_last_frame.lock() {
-                                    guard.repush_latest(ka_metrics.elapsed_us(), &ka_source);
+                            Duration::from_millis(500)
+                        };
+                        if ka_signal.wait_until_or_notified(gen_before, wait) {
+                            break;
+                        }
+                    })
+                    .ok()
+            }
+            BroadcastVideoPipeline::Raw {
+                video_source,
+                staging_pipeline,
+                last_frame,
+                ..
+            } => {
+                // Static-screen keepalive & staging-ring tail flush:
+                // - Woken immediately via `KeepaliveSignal` when a frame enters the pending staging slot,
+                //   then sleeps the exact remaining time up to 40 ms so clicks/scrolls flush promptly.
+                // - Checks pending age lock-free during active motion (zero mutex contention with WGC).
+                // - If WGC has no pixel changes and no pending frame for >= 500 ms while visible viewers
+                //   are connected, re-pushes the latest I420 frame (zero-copy) for fast late-join recovery.
+                let ka_signal = Arc::clone(&keepalive_signal);
+                let ka_viewers = Arc::clone(&active_video_viewers_atomic);
+                let ka_limits = limits.clone();
+                let ka_metrics = metrics.clone();
+                let ka_last_frame = Arc::clone(last_frame);
+                let ka_source = video_source.clone();
+                let ka_staging = staging_pipeline.clone();
+                thread::Builder::new()
+                    .name("ribbit-live-video-keepalive".to_string())
+                    .spawn(move || {
+                        let mut last_keepalive_at = Instant::now();
+                        loop {
+                            let gen_before = ka_signal.generation();
+                            let active_viewers = ka_viewers.load(Ordering::Relaxed);
+                            let now_ms = ka_metrics.elapsed_ms();
+
+                            let wait = if active_viewers > 0 {
+                                if let Some(rem) =
+                                    ka_staging.pending_remaining(now_ms, PENDING_FLUSH_DELAY)
+                                {
+                                    if rem.is_zero() {
+                                        match ka_staging.flush_if_stale(
+                                            PENDING_FLUSH_DELAY,
+                                            &ka_source,
+                                            &ka_limits,
+                                            &ka_metrics,
+                                            &ka_last_frame,
+                                        ) {
+                                            FlushOutcome::Flushed => {
+                                                last_keepalive_at = Instant::now();
+                                                continue;
+                                            }
+                                            FlushOutcome::Empty => continue,
+                                            FlushOutcome::NotReady(still_rem) => {
+                                                still_rem.max(Duration::from_millis(1))
+                                            }
+                                        }
+                                    } else {
+                                        rem
+                                    }
+                                } else {
+                                    let last_ms =
+                                        ka_metrics.last_frame_epoch_ms.load(Ordering::Relaxed);
+                                    let since_capture_ms = now_ms.saturating_sub(last_ms);
+                                    if last_ms > 0
+                                        && since_capture_ms >= 500
+                                        && last_keepalive_at.elapsed()
+                                            >= Duration::from_millis(500)
+                                    {
+                                        if let Ok(mut guard) = ka_last_frame.lock() {
+                                            guard.repush_latest(
+                                                ka_metrics.elapsed_us(),
+                                                &ka_source,
+                                            );
+                                        }
+                                        last_keepalive_at = Instant::now();
+                                        Duration::from_millis(500)
+                                    } else if last_ms > 0 && since_capture_ms < 500 {
+                                        Duration::from_millis(500 - since_capture_ms)
+                                    } else {
+                                        Duration::from_millis(500)
+                                            .saturating_sub(last_keepalive_at.elapsed())
+                                            .max(Duration::from_millis(10))
+                                    }
                                 }
-                                last_keepalive_at = Instant::now();
-                                Duration::from_millis(500)
-                            } else if last_ms > 0 && since_capture_ms < 500 {
-                                Duration::from_millis(500 - since_capture_ms)
                             } else {
                                 Duration::from_millis(500)
-                                    .saturating_sub(last_keepalive_at.elapsed())
-                                    .max(Duration::from_millis(10))
+                            };
+
+                            if ka_signal.wait_until_or_notified(gen_before, wait) {
+                                break;
                             }
                         }
-                    } else {
-                        Duration::from_millis(500)
-                    };
-
-                    if ka_signal.wait_until_or_notified(gen_before, wait) {
-                        break;
-                    }
-                }
-            })
-            .ok();
+                    })
+                    .ok()
+            }
+        };
 
         let session_id = self.next_session_id;
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
@@ -894,8 +1188,7 @@ impl NativeBroadcaster {
             source_pid: target.pid(),
             source_width: src_w.max(64),
             source_height: src_h.max(64),
-            video_source,
-            video_track,
+            video_pipeline,
             audio_track,
             audio_pcm_queue,
             audio_pacer_ctrl,
@@ -905,10 +1198,8 @@ impl NativeBroadcaster {
             has_audio: false,
             audio_label: None,
             video_capture: Some(video_capture),
-            staging_pipeline,
             limits,
             metrics,
-            last_frame,
             keepalive_signal,
             keepalive_thread,
             viewer_count_atomic,
@@ -975,7 +1266,7 @@ impl NativeBroadcaster {
         }
 
         // Stop old WGC session (intentional_stop = true prevents spurious CaptureEnded)
-        // and immediately start the new WGC session targeting the SAME NativeVideoSource.
+        // and immediately start the new WGC session targeting the SAME NativeVideoSource(s).
         if let Some(old_cap) = session.video_capture.take() {
             old_cap.stop();
         }
@@ -983,8 +1274,22 @@ impl NativeBroadcaster {
         session.metrics.last_height.store(0, Ordering::Relaxed);
         session.metrics.last_raw_width.store(0, Ordering::Relaxed);
         session.metrics.last_raw_height.store(0, Ordering::Relaxed);
-        if let Ok(mut cached) = session.last_frame.lock() {
-            cached.clear();
+        match &session.video_pipeline {
+            BroadcastVideoPipeline::Raw { last_frame, .. } => {
+                if let Ok(mut cached) = last_frame.lock() {
+                    cached.clear();
+                }
+            }
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => {
+                coordinator.clear();
+                coordinator
+                    .full_bitrate_kbps
+                    .store(session.bitrate_kbps, Ordering::Relaxed);
+                coordinator.light_bitrate_kbps.store(
+                    compute_light_tier_cap_kbps(session.bitrate_kbps),
+                    Ordering::Relaxed,
+                );
+            }
         }
 
         let on_closed_sink = Arc::clone(&event_sink);
@@ -996,12 +1301,11 @@ impl NativeBroadcaster {
 
         let new_cap = CaptureSession::start(
             &target,
-            session.video_source.clone(),
+            session
+                .video_pipeline
+                .capture_pipeline(&session.active_video_viewers_atomic),
             session.limits.clone(),
             session.metrics.clone(),
-            Arc::clone(&session.last_frame),
-            Arc::clone(&session.active_video_viewers_atomic),
-            session.staging_pipeline.clone(),
             on_closed,
         )?;
 
@@ -1022,16 +1326,33 @@ impl NativeBroadcaster {
             session.limits.max_height.load(Ordering::Relaxed),
         );
 
-        // Update bitrate / FPS / degradation / per-viewer scaling across all connected viewers live.
+        // Update bitrate / FPS / degradation / per-viewer scaling or HW tier across all viewers live.
         let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
         let bitrate_changed = session.bitrate_kbps != prev_bitrate;
+        let is_hw = session.video_pipeline.is_hw_encoded();
         for slot in session.viewers.values_mut() {
-            let scale = compute_viewer_scale_down(
-                out_w,
-                out_h,
-                slot.requested_max_width,
-                slot.requested_max_height,
-            );
+            let scale = if is_hw {
+                let next_tier = if slot.bwe_demoted
+                    || should_use_light_for_viewport(
+                        out_w,
+                        out_h,
+                        slot.requested_max_width,
+                        slot.requested_max_height,
+                    ) {
+                    HwVideoTier::Light
+                } else {
+                    HwVideoTier::Full
+                };
+                switch_viewer_hw_tier(&session.video_pipeline, slot, next_tier);
+                1.0
+            } else {
+                compute_viewer_scale_down(
+                    out_w,
+                    out_h,
+                    slot.requested_max_width,
+                    slot.requested_max_height,
+                )
+            };
             slot.applied_scale = scale;
             apply_video_sender_params(
                 &slot.video_sender,
@@ -1044,6 +1365,11 @@ impl NativeBroadcaster {
             if bitrate_changed {
                 apply_pc_bitrate(&slot.pc, session.bitrate_kbps);
             }
+        }
+        sync_active_video_viewers(session);
+        if let BroadcastVideoPipeline::HwEncoded { coordinator, .. } = &session.video_pipeline {
+            coordinator.request_keyframe(HwVideoTier::Full);
+            coordinator.request_keyframe(HwVideoTier::Light);
         }
 
         // Re-apply audio choice if provided or if currently in Auto mode (so switching from
@@ -1100,14 +1426,41 @@ impl NativeBroadcaster {
 
         let (cap_w, cap_h) = current_capture_output_dims(session);
         let bitrate_changed = session.bitrate_kbps != prev_bitrate;
+        let is_hw = session.video_pipeline.is_hw_encoded();
+        if let BroadcastVideoPipeline::HwEncoded { coordinator, .. } = &session.video_pipeline {
+            coordinator
+                .full_bitrate_kbps
+                .store(session.bitrate_kbps, Ordering::Relaxed);
+            let light_cap = compute_light_tier_cap_kbps(session.bitrate_kbps);
+            let cur_light = coordinator.light_bitrate_kbps.load(Ordering::Relaxed);
+            coordinator
+                .light_bitrate_kbps
+                .store(cur_light.min(light_cap).max(600), Ordering::Relaxed);
+        }
 
         for slot in session.viewers.values_mut() {
-            let scale = compute_viewer_scale_down(
-                cap_w,
-                cap_h,
-                slot.requested_max_width,
-                slot.requested_max_height,
-            );
+            let scale = if is_hw {
+                let next_tier = if slot.bwe_demoted
+                    || should_use_light_for_viewport(
+                        cap_w,
+                        cap_h,
+                        slot.requested_max_width,
+                        slot.requested_max_height,
+                    ) {
+                    HwVideoTier::Light
+                } else {
+                    HwVideoTier::Full
+                };
+                switch_viewer_hw_tier(&session.video_pipeline, slot, next_tier);
+                1.0
+            } else {
+                compute_viewer_scale_down(
+                    cap_w,
+                    cap_h,
+                    slot.requested_max_width,
+                    slot.requested_max_height,
+                )
+            };
             slot.applied_scale = scale;
             apply_video_sender_params(
                 &slot.video_sender,
@@ -1121,13 +1474,20 @@ impl NativeBroadcaster {
                 apply_pc_bitrate(&slot.pc, session.bitrate_kbps);
             }
         }
+        sync_active_video_viewers(session);
+        if (next_w != cur_w || next_h != cur_h || next_fps != cur_fps) && is_hw {
+            if let BroadcastVideoPipeline::HwEncoded { coordinator, .. } = &session.video_pipeline {
+                coordinator.request_keyframe(HwVideoTier::Full);
+                coordinator.request_keyframe(HwVideoTier::Light);
+            }
+        }
         Ok(())
     }
 
     /// Applies per-viewer visibility and display-size constraints without affecting audio
     /// or other viewers. Setting `visible = false` pauses that viewer's video encoder
     /// (`enc.active = false`); returning to `visible = true` resumes encoding and re-pushes
-    /// the cached frame immediately for instant recovery on static screens.
+    /// the cached frame (or requests an immediate HW IDR keyframe) for instant static recovery.
     pub fn update_viewer_constraints(
         &mut self,
         viewer_id: &str,
@@ -1142,6 +1502,7 @@ impl NativeBroadcaster {
         let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
         let bitrate_kbps = session.bitrate_kbps;
         let content_hint = session.content_hint.clone();
+        let is_hw = session.video_pipeline.is_hw_encoded();
 
         let Some(slot) = session.viewers.get_mut(viewer_id) else {
             return Ok(());
@@ -1156,12 +1517,29 @@ impl NativeBroadcaster {
             }
         }
 
-        let scale = compute_viewer_scale_down(
-            cap_w,
-            cap_h,
-            slot.requested_max_width,
-            slot.requested_max_height,
-        );
+        let scale = if is_hw {
+            let desired_tier = if slot.bwe_demoted
+                || should_use_light_for_viewport(
+                    cap_w,
+                    cap_h,
+                    slot.requested_max_width,
+                    slot.requested_max_height,
+                ) {
+                HwVideoTier::Light
+            } else {
+                HwVideoTier::Full
+            };
+            switch_viewer_hw_tier(&session.video_pipeline, slot, desired_tier);
+            1.0
+        } else {
+            compute_viewer_scale_down(
+                cap_w,
+                cap_h,
+                slot.requested_max_width,
+                slot.requested_max_height,
+            )
+        };
+
         let params_changed =
             was_visible != slot.visible || (scale - slot.applied_scale).abs() > f64::EPSILON;
         if params_changed {
@@ -1178,13 +1556,25 @@ impl NativeBroadcaster {
             );
         }
 
+        let resumed_tier = slot.tier;
         sync_active_video_viewers(session);
 
-        // When a hidden viewer returns, re-push the latest cached frame so even a static
-        // desktop renders immediately instead of waiting for the 500 ms keepalive tick.
+        // When a hidden viewer returns, re-push the latest cached frame (or request an immediate
+        // GPU IDR keyframe) so even a static desktop renders immediately.
         if !was_visible && visible {
-            if let Ok(mut guard) = session.last_frame.lock() {
-                guard.repush_latest(session.metrics.elapsed_us(), &session.video_source);
+            match &session.video_pipeline {
+                BroadcastVideoPipeline::Raw {
+                    video_source,
+                    last_frame,
+                    ..
+                } => {
+                    if let Ok(mut guard) = last_frame.lock() {
+                        guard.repush_latest(session.metrics.elapsed_us(), video_source);
+                    }
+                }
+                BroadcastVideoPipeline::HwEncoded { coordinator, .. } => {
+                    coordinator.request_keyframe(resumed_tier);
+                }
             }
         }
 
@@ -1229,9 +1619,11 @@ impl NativeBroadcaster {
             .create_peer_connection(cfg)
             .map_err(|e| format!("create_peer_connection failed: {e:?}"))?;
 
+        let is_hw_encoded = session.video_pipeline.is_hw_encoded();
+        let initial_track = session.video_pipeline.track_for_tier(HwVideoTier::Full);
         let video_transceiver = pc
             .add_transceiver(
-                MediaStreamTrack::Video(session.video_track.clone()),
+                MediaStreamTrack::Video(initial_track),
                 RtpTransceiverInit {
                     direction: RtpTransceiverDirection::SendOnly,
                     stream_ids: vec![STREAM_ID.to_string()],
@@ -1241,14 +1633,21 @@ impl NativeBroadcaster {
             .map_err(|e| format!("add_transceiver(video) failed: {e:?}"))?;
 
         let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
-        let preferred_codecs =
-            select_preferred_video_codecs(&factory, session.codec.as_deref());
+        let preferred_codecs = select_preferred_video_codecs_for_mode(
+            &factory,
+            session.codec.as_deref(),
+            is_hw_encoded,
+        );
         if !preferred_codecs.is_empty() {
             let _ = video_transceiver.set_codec_preferences(preferred_codecs);
         }
 
         let video_sender = video_transceiver.sender();
-        video_sender.set_video_encoder_backend(VideoEncoderBackend::Auto);
+        video_sender.set_video_encoder_backend(if is_hw_encoded {
+            VideoEncoderBackend::PreEncoded
+        } else {
+            VideoEncoderBackend::Auto
+        });
         apply_video_sender_params(
             &video_sender,
             session.bitrate_kbps,
@@ -1336,6 +1735,12 @@ impl NativeBroadcaster {
                 requested_max_width: None,
                 requested_max_height: None,
                 applied_scale: 1.0,
+                tier: HwVideoTier::Full,
+                bwe_demoted: false,
+                low_bwe_streak: 0,
+                high_bwe_streak: 0,
+                last_tier_switch_at: Instant::now(),
+                promote_cooldown_secs: 6,
                 last_bytes_sent: 0,
                 last_stats_at: Instant::now(),
             },
@@ -1376,10 +1781,22 @@ impl NativeBroadcaster {
             let _ = slot.pc.add_ice_candidate(cand).await;
         }
 
-        // Re-push latest cached frame so a newly-answered viewer renders immediately even on a
-        // completely static desktop.
-        if let Ok(mut guard) = session.last_frame.lock() {
-            guard.repush_latest(session.metrics.elapsed_us(), &session.video_source);
+        // Re-push latest cached frame (or request an immediate GPU IDR keyframe) so a
+        // newly-answered viewer renders immediately even on a completely static desktop.
+        let viewer_tier = slot.tier;
+        match &session.video_pipeline {
+            BroadcastVideoPipeline::Raw {
+                video_source,
+                last_frame,
+                ..
+            } => {
+                if let Ok(mut guard) = last_frame.lock() {
+                    guard.repush_latest(session.metrics.elapsed_us(), video_source);
+                }
+            }
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => {
+                coordinator.request_keyframe(viewer_tier);
+            }
         }
 
         Ok(())
@@ -1508,10 +1925,28 @@ impl NativeBroadcaster {
 
         raw_viewers.sort_by(|a, b| a.viewer_id.cmp(&b.viewer_id));
 
+        let (cap_w, cap_h) = current_capture_output_dims(session);
+        let full_bitrate_kbps = session.bitrate_kbps;
+        let light_cap_kbps = compute_light_tier_cap_kbps(full_bitrate_kbps);
+        let (hw_single_encode, hw_badge, cur_light_kbps) = match &session.video_pipeline {
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => (
+                true,
+                coordinator.encoder_badge.clone(),
+                coordinator.light_bitrate_kbps.load(Ordering::Relaxed),
+            ),
+            BroadcastVideoPipeline::Raw { .. } => (false, String::new(), 0),
+        };
+
         let mut viewers_stats = Vec::with_capacity(raw_viewers.len());
         let mut total_bitrate_kbps = 0u32;
-        let mut primary_encoder = String::new();
-        let mut primary_hw = false;
+        let mut primary_encoder = if hw_single_encode {
+            hw_badge.clone()
+        } else {
+            String::new()
+        };
+        let mut primary_hw = hw_single_encode;
+        let mut any_tier_switched = false;
+        let mut min_light_target_kbps: Option<u32> = None;
 
         for raw in raw_viewers {
             let Some(slot) = session.viewers.get_mut(&raw.viewer_id) else {
@@ -1529,9 +1964,85 @@ impl NativeBroadcaster {
                 0
             };
 
-            if primary_encoder.is_empty() && !raw.encoder_implementation.is_empty() {
-                primary_encoder = raw.encoder_implementation.clone();
-                primary_hw = raw.is_hardware_encoder;
+            // Phase 2 automatic BWE tier routing in HW single-encode mode:
+            // move congested viewers to the lazy Light GPU tier without impacting Full-tier viewers.
+            if hw_single_encode && slot.visible && raw.state == "connected" {
+                let viewport_wants_light = should_use_light_for_viewport(
+                    cap_w,
+                    cap_h,
+                    slot.requested_max_width,
+                    slot.requested_max_height,
+                );
+                let action = evaluate_bwe_tier_step(
+                    slot.tier,
+                    slot.bwe_demoted,
+                    viewport_wants_light,
+                    &raw.quality_limitation,
+                    raw.target_bitrate_kbps,
+                    full_bitrate_kbps,
+                    cur_light_kbps,
+                    light_cap_kbps,
+                    slot.last_tier_switch_at.elapsed(),
+                    slot.promote_cooldown_secs,
+                    &mut slot.low_bwe_streak,
+                    &mut slot.high_bwe_streak,
+                );
+                match action {
+                    BweTierAction::DemoteToLight => {
+                        slot.bwe_demoted = true;
+                        slot.promote_cooldown_secs =
+                            (slot.promote_cooldown_secs.saturating_mul(2)).min(48);
+                        if switch_viewer_hw_tier(
+                            &session.video_pipeline,
+                            slot,
+                            HwVideoTier::Light,
+                        ) {
+                            any_tier_switched = true;
+                        }
+                    }
+                    BweTierAction::PromoteToFull => {
+                        slot.bwe_demoted = false;
+                        if switch_viewer_hw_tier(
+                            &session.video_pipeline,
+                            slot,
+                            HwVideoTier::Full,
+                        ) {
+                            any_tier_switched = true;
+                        }
+                    }
+                    BweTierAction::Keep => {}
+                }
+
+                if slot.tier == HwVideoTier::Light && raw.target_bitrate_kbps > 0 {
+                    min_light_target_kbps = Some(match min_light_target_kbps {
+                        Some(cur) => cur.min(raw.target_bitrate_kbps),
+                        None => raw.target_bitrate_kbps,
+                    });
+                }
+            }
+
+            let viewer_encoder_impl = if hw_single_encode {
+                hw_badge.clone()
+            } else {
+                raw.encoder_implementation
+            };
+            let viewer_is_hw = if hw_single_encode {
+                true
+            } else {
+                raw.is_hardware_encoder
+            };
+            let viewer_tier = if hw_single_encode {
+                match slot.tier {
+                    HwVideoTier::Full => "full".to_string(),
+                    HwVideoTier::Light => "light".to_string(),
+                }
+            } else {
+                String::new()
+            };
+
+            if primary_encoder.is_empty() && !viewer_encoder_impl.is_empty() {
+                primary_encoder = viewer_encoder_impl.clone();
+                primary_hw = viewer_is_hw;
             }
             total_bitrate_kbps = total_bitrate_kbps.saturating_add(bitrate_kbps);
 
@@ -1543,12 +2054,30 @@ impl NativeBroadcaster {
                 fps: raw.fps,
                 bitrate_kbps,
                 target_bitrate_kbps: raw.target_bitrate_kbps,
-                encoder_implementation: raw.encoder_implementation,
-                is_hardware_encoder: raw.is_hardware_encoder,
+                encoder_implementation: viewer_encoder_impl,
+                is_hardware_encoder: viewer_is_hw,
                 rtt_ms: raw.rtt_ms,
                 quality_limitation: raw.quality_limitation,
+                tier: viewer_tier,
             });
         }
+
+        if any_tier_switched {
+            sync_active_video_viewers(session);
+        }
+        let active_hw_tiers = if let BroadcastVideoPipeline::HwEncoded { coordinator, .. } =
+            &session.video_pipeline
+        {
+            let next_light_kbps = min_light_target_kbps
+                .map(|min_t| min_t.clamp(600, light_cap_kbps))
+                .unwrap_or(light_cap_kbps);
+            coordinator
+                .light_bitrate_kbps
+                .store(next_light_kbps, Ordering::Relaxed);
+            coordinator.active_tier_count()
+        } else {
+            0
+        };
 
         NativeBroadcastStats {
             is_active: true,
@@ -1562,6 +2091,8 @@ impl NativeBroadcaster {
             active_video_viewers: session.active_video_viewers_atomic.load(Ordering::Relaxed),
             encoder_implementation: primary_encoder,
             is_hardware_encoder: primary_hw,
+            hw_single_encode,
+            active_hw_tiers,
             total_bitrate_kbps,
             viewers: viewers_stats,
         }
@@ -1976,5 +2507,550 @@ mod tests {
         );
         assert_eq!(last_bytes, 500_000);
         assert_eq!(last_at, t2);
+    }
+
+    #[test]
+    fn hw_single_encode_codec_policy_honors_explicit_overrides() {
+        assert!(should_attempt_hw_single_encode(None));
+        assert!(should_attempt_hw_single_encode(Some("")));
+        assert!(should_attempt_hw_single_encode(Some("auto")));
+        assert!(should_attempt_hw_single_encode(Some("AUTO")));
+        assert!(should_attempt_hw_single_encode(Some("h264")));
+        assert!(should_attempt_hw_single_encode(Some("H264")));
+        assert!(!should_attempt_hw_single_encode(Some("vp8")));
+        assert!(!should_attempt_hw_single_encode(Some("vp9")));
+        assert!(!should_attempt_hw_single_encode(Some("av1")));
+    }
+
+    #[test]
+    fn light_tier_cap_and_viewport_threshold_scale_sensibly() {
+        assert_eq!(compute_light_tier_cap_kbps(6000), 2000);
+        assert_eq!(compute_light_tier_cap_kbps(1500), 800);
+        assert_eq!(compute_light_tier_cap_kbps(12000), 2500);
+
+        // Full-screen or large 1080p viewport -> stays on Full tier.
+        assert!(!should_use_light_for_viewport(1920, 1080, None, None));
+        assert!(!should_use_light_for_viewport(1920, 1080, Some(1920), Some(1080)));
+        assert!(!should_use_light_for_viewport(1920, 1080, Some(1600), Some(900)));
+
+        // Small windowed viewport (scale >= 1.5x) -> routes to Light GPU tier.
+        assert!(should_use_light_for_viewport(1920, 1080, Some(1280), Some(720)));
+        assert!(should_use_light_for_viewport(1920, 1080, Some(960), Some(540)));
+    }
+
+    #[test]
+    fn bwe_tier_router_demotes_and_promotes_with_hysteresis_and_cooldown() {
+        let mut low_streak = 0u8;
+        let mut high_streak = 0u8;
+
+        // 1 low-BWE tick is absorbed (no flap on single spike).
+        assert_eq!(
+            evaluate_bwe_tier_step(
+                HwVideoTier::Full,
+                false,
+                false,
+                "none",
+                2500,
+                6000,
+                2000,
+                2000,
+                Duration::from_secs(30),
+                12,
+                &mut low_streak,
+                &mut high_streak,
+            ),
+            BweTierAction::Keep
+        );
+        assert_eq!(low_streak, 1);
+
+        // 2nd consecutive low-BWE or bandwidth-limited tick demotes only this viewer to Light.
+        assert_eq!(
+            evaluate_bwe_tier_step(
+                HwVideoTier::Full,
+                false,
+                false,
+                "bandwidth",
+                2500,
+                6000,
+                2000,
+                2000,
+                Duration::from_secs(30),
+                12,
+                &mut low_streak,
+                &mut high_streak,
+            ),
+            BweTierAction::DemoteToLight
+        );
+        assert_eq!(low_streak, 0);
+
+        // Viewport-routed Light viewer (!bwe_demoted) never auto-promotes via BWE.
+        assert_eq!(
+            evaluate_bwe_tier_step(
+                HwVideoTier::Light,
+                false,
+                true,
+                "none",
+                5000,
+                6000,
+                2000,
+                2000,
+                Duration::from_secs(60),
+                12,
+                &mut low_streak,
+                &mut high_streak,
+            ),
+            BweTierAction::Keep
+        );
+
+        // BWE-demoted viewer during cooldown stays on Light even with high BWE.
+        assert_eq!(
+            evaluate_bwe_tier_step(
+                HwVideoTier::Light,
+                true,
+                false,
+                "none",
+                3000,
+                6000,
+                2000,
+                2000,
+                Duration::from_secs(5),
+                12,
+                &mut low_streak,
+                &mut high_streak,
+            ),
+            BweTierAction::Keep
+        );
+
+        // After cooldown elapses, requires 3 consecutive healthy ticks to promote back to Full.
+        for expected_streak in 1..=2 {
+            assert_eq!(
+                evaluate_bwe_tier_step(
+                    HwVideoTier::Light,
+                    true,
+                    false,
+                    "none",
+                    2500,
+                    6000,
+                    2000,
+                    2000,
+                    Duration::from_secs(15),
+                    12,
+                    &mut low_streak,
+                    &mut high_streak,
+                ),
+                BweTierAction::Keep
+            );
+            assert_eq!(high_streak, expected_streak);
+        }
+        assert_eq!(
+            evaluate_bwe_tier_step(
+                HwVideoTier::Light,
+                true,
+                false,
+                "none",
+                2500,
+                6000,
+                2000,
+                2000,
+                Duration::from_secs(15),
+                12,
+                &mut low_streak,
+                &mut high_streak,
+            ),
+            BweTierAction::PromoteToFull
+        );
+        assert_eq!(high_streak, 0);
+    }
+
+    #[tokio::test]
+    async fn hw_single_encode_lifecycle_tier_switch_and_raw_vp8_fallback() {
+        let sources = list_capture_sources_impl(std::process::id()).expect("sources");
+        let primary = sources
+            .into_iter()
+            .find(|s| s.kind == CaptureSourceKind::Monitor)
+            .expect("at least one monitor");
+
+        let mut broadcaster = NativeBroadcaster::default();
+
+        // 1. Explicit VP8 codec must cleanly take the Raw fallback path (hw_single_encode == false).
+        let noop_sink: EventSink = Arc::new(|_| {});
+        broadcaster
+            .start_broadcast(
+                NativeStartOptions {
+                    source_id: primary.id.clone(),
+                    max_width: 1280,
+                    max_height: 720,
+                    max_fps: 30,
+                    content_hint: "detail".to_string(),
+                    bitrate_kbps: 4000,
+                    codec: Some("vp8".to_string()),
+                    audio_choice: NativeAudioChoice::Off,
+                    ice_servers: Vec::new(),
+                },
+                noop_sink,
+            )
+            .expect("start_broadcast(vp8)");
+        broadcaster
+            .add_viewer("vp8-viewer".to_string())
+            .await
+            .expect("add_viewer(vp8)");
+        let vp8_stats = broadcaster.get_stats().await;
+        assert!(vp8_stats.is_active);
+        assert!(!vp8_stats.hw_single_encode);
+        assert_eq!(vp8_stats.active_hw_tiers, 0);
+        broadcaster.stop_broadcast();
+
+        // 2. Auto mode on a GPU host with Windows HW H.264 MFT uses zero-copy HW single-encode,
+        //    offers H.264, switches Full -> Light -> Full via set_track(), and tears down cleanly.
+        let Some(probe) = probe_hw_h264_encoder() else {
+            return;
+        };
+
+        let events = Arc::new(StdMutex::new(Vec::<NativeSignalEvent>::new()));
+        let ev_clone = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |ev| {
+            if let Ok(mut list) = ev_clone.lock() {
+                list.push(ev);
+            }
+        });
+
+        broadcaster
+            .start_broadcast(
+                NativeStartOptions {
+                    source_id: primary.id.clone(),
+                    max_width: 1920,
+                    max_height: 1080,
+                    max_fps: 30,
+                    content_hint: "detail".to_string(),
+                    bitrate_kbps: 6000,
+                    codec: None,
+                    audio_choice: NativeAudioChoice::Off,
+                    ice_servers: Vec::new(),
+                },
+                sink,
+            )
+            .expect("start_broadcast(auto hw)");
+
+        broadcaster
+            .add_viewer("v-full".to_string())
+            .await
+            .expect("add_viewer(v-full)");
+        broadcaster
+            .add_viewer("v-light".to_string())
+            .await
+            .expect("add_viewer(v-light)");
+
+        let has_h264_offer = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, NativeSignalEvent::Offer { sdp, .. } if sdp.contains("H264/90000")));
+        assert!(has_h264_offer, "expected H264/90000 in HW single-encode SDP offer");
+
+        // Route v-light to Light tier via small viewport constraints while v-full stays Full.
+        broadcaster
+            .update_viewer_constraints("v-light", true, Some(960), Some(540))
+            .expect("switch v-light to Light");
+
+        // Give WGC + keepalive a brief moment to encode both tiers on real GPU hardware.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let stats_two_tiers = broadcaster.get_stats().await;
+        assert!(stats_two_tiers.hw_single_encode);
+        assert!(stats_two_tiers.is_hardware_encoder);
+        assert_eq!(stats_two_tiers.encoder_implementation, probe.short_badge);
+        assert_eq!(stats_two_tiers.viewer_count, 2);
+        let full_v = stats_two_tiers
+            .viewers
+            .iter()
+            .find(|v| v.viewer_id == "v-full")
+            .unwrap();
+        let light_v = stats_two_tiers
+            .viewers
+            .iter()
+            .find(|v| v.viewer_id == "v-light")
+            .unwrap();
+        assert_eq!(full_v.tier, "full");
+        assert_eq!(light_v.tier, "light");
+
+        // Maximizing v-light promotes it back to Full and lets Light tier tear down cleanly.
+        broadcaster
+            .update_viewer_constraints("v-light", true, Some(1920), Some(1080))
+            .expect("promote v-light back to Full");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let stats_one_tier = broadcaster.get_stats().await;
+        let promoted_v = stats_one_tier
+            .viewers
+            .iter()
+            .find(|v| v.viewer_id == "v-light")
+            .unwrap();
+        assert_eq!(promoted_v.tier, "full");
+        assert!(
+            stats_one_tier.active_hw_tiers <= 1,
+            "Light GPU tier must lazily tear down when 0 viewers remain (got {})",
+            stats_one_tier.active_hw_tiers
+        );
+
+        broadcaster.stop_broadcast();
+        assert!(!broadcaster.is_active());
+    }
+
+    #[tokio::test]
+    async fn hw_single_encode_end_to_end_loopback_rtp_and_live_tier_switch() {
+        let Some(probe) = probe_hw_h264_encoder() else {
+            return;
+        };
+
+        let sources = list_capture_sources_impl(std::process::id()).expect("sources");
+        let primary = sources
+            .into_iter()
+            .find(|s| s.kind == CaptureSourceKind::Monitor)
+            .expect("at least one monitor");
+
+        let mut broadcaster = NativeBroadcaster::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<NativeSignalEvent>();
+        let sink: EventSink = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        broadcaster
+            .start_broadcast(
+                NativeStartOptions {
+                    source_id: primary.id.clone(),
+                    max_width: 1920,
+                    max_height: 1080,
+                    max_fps: 30,
+                    content_hint: "detail".to_string(),
+                    bitrate_kbps: 4000,
+                    codec: None,
+                    audio_choice: NativeAudioChoice::Off,
+                    ice_servers: Vec::new(),
+                },
+                sink,
+            )
+            .expect("start_broadcast");
+
+        broadcaster
+            .add_viewer("loopback-1".to_string())
+            .await
+            .expect("add_viewer");
+
+        // Grab SDP Offer emitted by broadcaster.
+        let mut offer_sdp = None;
+        let mut host_candidates = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(NativeSignalEvent::Offer { sdp, .. })) => {
+                    offer_sdp = Some(sdp);
+                    break;
+                }
+                Ok(Some(NativeSignalEvent::IceCandidate { candidate, .. })) => {
+                    host_candidates.push(candidate);
+                }
+                _ => {}
+            }
+        }
+        let offer_sdp = offer_sdp.expect("broadcaster must emit SDP offer");
+        let first_h264_pt = offer_sdp.lines().find_map(|l| {
+            l.strip_prefix("a=rtpmap:")
+                .and_then(|rest| rest.strip_suffix(" H264/90000"))
+        });
+        let first_h264_fmtp = first_h264_pt.and_then(|pt| {
+            let prefix = format!("a=fmtp:{pt} ");
+            offer_sdp.lines().find(|l| l.starts_with(&prefix))
+        });
+        assert!(
+            first_h264_fmtp
+                .is_some_and(|l| l.contains("profile-level-id=42e0") && l.contains("packetization-mode=1")),
+            "expected first H.264 codec to prefer Constrained Baseline 42e0 + packetization-mode=1, got: {first_h264_fmtp:?}"
+        );
+
+        // Spin up a real receiving WebRTC PeerConnection to complete Offer/Answer + ICE.
+        let rx_factory = PeerConnectionFactory::default();
+        rx_factory.set_adm_recording_enabled(false);
+        rx_factory.set_adm_playout_enabled(false);
+        let mut rx_cfg = RtcConfiguration::default();
+        rx_cfg.ice_servers = Vec::new();
+        let rx_pc = rx_factory
+            .create_peer_connection(rx_cfg)
+            .expect("create receiver pc");
+
+        let (rx_ice_tx, mut rx_ice_rx) =
+            tokio::sync::mpsc::unbounded_channel::<NativeIceCandidateDto>();
+        rx_pc.on_ice_candidate(Some(Box::new(move |cand| {
+            let _ = rx_ice_tx.send(NativeIceCandidateDto {
+                candidate: cand.candidate(),
+                sdp_mid: Some(cand.sdp_mid()),
+                sdp_mline_index: Some(cand.sdp_mline_index()),
+            });
+        })));
+
+        let parsed_offer = SessionDescription::parse(&offer_sdp, SdpType::Offer)
+            .expect("parse broadcaster offer");
+        rx_pc
+            .set_remote_description(parsed_offer)
+            .await
+            .expect("rx set_remote_description");
+
+        let answer = rx_pc
+            .create_answer(libwebrtc::peer_connection::AnswerOptions::default())
+            .await
+            .expect("rx create_answer");
+        let answer_sdp = answer.to_string();
+        rx_pc
+            .set_local_description(answer)
+            .await
+            .expect("rx set_local_description");
+
+        broadcaster
+            .handle_answer("loopback-1", &answer_sdp)
+            .await
+            .expect("broadcaster handle_answer");
+
+        // Exchange ICE candidates until both sides connect and RTP packets flow.
+        for cand in host_candidates.drain(..) {
+            if let Ok(parsed) = IceCandidate::parse(
+                cand.sdp_mid.as_deref().unwrap_or("0"),
+                cand.sdp_mline_index.unwrap_or(0),
+                &cand.candidate,
+            ) {
+                let _ = rx_pc.add_ice_candidate(parsed).await;
+            }
+        }
+
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut connected = false;
+        let mut sent_video_packets = false;
+        let mut full_stats_dims = (0u32, 0u32);
+        while tokio::time::Instant::now() < connect_deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let NativeSignalEvent::IceCandidate { candidate, .. } = ev {
+                    if let Ok(parsed) = IceCandidate::parse(
+                        candidate.sdp_mid.as_deref().unwrap_or("0"),
+                        candidate.sdp_mline_index.unwrap_or(0),
+                        &candidate.candidate,
+                    ) {
+                        let _ = rx_pc.add_ice_candidate(parsed).await;
+                    }
+                }
+            }
+            while let Ok(cand) = rx_ice_rx.try_recv() {
+                let _ = broadcaster.handle_ice("loopback-1", cand).await;
+            }
+
+            let stats = broadcaster.get_stats().await;
+            if let Some(v) = stats.viewers.first() {
+                if v.state == "connected" {
+                    connected = true;
+                }
+                if v.width > 0 && v.height > 0 && stats.total_bitrate_kbps > 0 {
+                    sent_video_packets = true;
+                    full_stats_dims = (v.width, v.height);
+                    eprintln!(
+                        "Loopback Full-tier connected: {}x{} @ {:.1} fps, {} kbps, enc={} (hw={}, tiers={})",
+                        v.width,
+                        v.height,
+                        v.fps,
+                        v.bitrate_kbps,
+                        v.encoder_implementation,
+                        v.is_hardware_encoder,
+                        stats.active_hw_tiers
+                    );
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        assert!(connected, "loopback PeerConnection must reach connected state");
+        assert!(
+            sent_video_packets,
+            "PassthroughVideoEncoder must transmit real {} H.264 RTP packets over WebRTC",
+            probe.short_badge
+        );
+
+        // Verify the remote receiver actually decoded our NVENC Annex-B H.264 bitstream!
+        let mut decoded_full = 0u32;
+        let decode_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < decode_deadline {
+            if let Ok(rx_stats) = rx_pc.get_stats().await {
+                for st in rx_stats {
+                    if let RtcStats::InboundRtp(i) = st {
+                        if i.stream.kind == "video" && i.inbound.frames_decoded > 0 {
+                            decoded_full = i.inbound.frames_decoded;
+                            eprintln!(
+                                "Loopback receiver decoded {} Full-tier frames ({}x{})",
+                                decoded_full, i.inbound.frame_width, i.inbound.frame_height
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            if decoded_full > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            decoded_full > 0,
+            "remote WebRTC decoder must decode at least 1 Full-tier NVENC H.264 frame"
+        );
+
+        // Now live-switch the connected viewer to Light tier via RtpSender::set_track() with zero renegotiation!
+        broadcaster
+            .update_viewer_constraints("loopback-1", true, Some(960), Some(540))
+            .expect("switch connected viewer to Light");
+
+        let switch_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_light_frame = false;
+        let mut decoded_light = false;
+        while tokio::time::Instant::now() < switch_deadline {
+            let stats = broadcaster.get_stats().await;
+            if let Some(v) = stats.viewers.first() {
+                if v.tier == "light" && v.width > 0 && v.width <= 1280 && v.height <= 720 {
+                    saw_light_frame = true;
+                }
+            }
+            if saw_light_frame {
+                if let Ok(rx_stats) = rx_pc.get_stats().await {
+                    for st in rx_stats {
+                        if let RtcStats::InboundRtp(i) = st {
+                            if i.stream.kind == "video"
+                                && i.inbound.frames_decoded > decoded_full
+                                && i.inbound.frame_width > 0
+                                && i.inbound.frame_width <= 1280
+                                && i.inbound.frame_height <= 720
+                            {
+                                eprintln!(
+                                    "Loopback receiver decoded Light-tier switch seamlessly: {}x{} (was {}x{}, total decoded={})",
+                                    i.inbound.frame_width,
+                                    i.inbound.frame_height,
+                                    full_stats_dims.0,
+                                    full_stats_dims.1,
+                                    i.inbound.frames_decoded
+                                );
+                                decoded_light = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if decoded_light {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert!(
+            saw_light_frame && decoded_light,
+            "live set_track() switch to Light tier must deliver and decode <= 1280x720 H.264 frames without reconnect (sent={saw_light_frame}, decoded={decoded_light})"
+        );
+
+        close_peer_connection(&rx_pc);
+        broadcaster.stop_broadcast();
+        assert!(!broadcaster.is_active());
     }
 }

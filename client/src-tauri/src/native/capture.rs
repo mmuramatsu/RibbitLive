@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
@@ -24,8 +25,11 @@ fn ensure_process_winrt_mta() {
 }
 
 use libwebrtc::native::yuv_helper;
-use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+use libwebrtc::video_frame::{
+    EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame, I420Buffer, VideoFrame, VideoRotation,
+};
 use libwebrtc::video_source::native::NativeVideoSource;
+use libwebrtc::video_source::VideoResolution;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
@@ -36,6 +40,7 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
+use super::hw_encoder::{EncodedAccessUnit, HwVideoTierEncoder};
 use super::sources::ResolvedCaptureTarget;
 
 /// Computes aspect-ratio-preserving even dimensions bounded by `(max_w, max_h)`.
@@ -55,6 +60,23 @@ pub fn compute_scaled_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32)
     let dst_w = (((f64::from(even_w) * scale).floor() as u32) & !1).max(2);
     let dst_h = (((f64::from(even_h) * scale).floor() as u32) & !1).max(2);
     (dst_w, dst_h)
+}
+
+/// Computes Light-tier target dimensions for a given Full-tier output resolution:
+/// - Streams above 720p (1080p, 1440p, 4K) scale cleanly down to fit within 1280x720.
+/// - Streams already <= 720p scale to ~2/3 (floored at >= 640x360) so Light always saves bitrate.
+pub fn compute_light_tier_dimensions(full_w: u32, full_h: u32) -> (u32, u32) {
+    let fw = (full_w & !1).max(2);
+    let fh = (full_h & !1).max(2);
+    if fw > 1280 || fh > 720 {
+        return compute_scaled_dimensions(fw, fh, 1280, 720);
+    }
+    if fw <= 640 && fh <= 360 {
+        return (fw, fh);
+    }
+    let target_w = (((fw * 2 + 2) / 3).max(640).min(fw) + 1) & !1;
+    let target_h = (((fh * 2 + 2) / 3).max(360).min(fh) + 1) & !1;
+    compute_scaled_dimensions(fw, fh, target_w.min(fw), target_h.min(fh))
 }
 
 #[derive(Debug, Clone)]
@@ -684,27 +706,415 @@ impl SharedStagingPipeline {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zero-copy GPU single-encode + lazy Light tier coordinator (Phase 1 & 2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HwVideoTier {
+    Full,
+    Light,
+}
+
+struct CachedVramFrame {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+struct HwGpuState {
+    cached_bgra: Option<CachedVramFrame>,
+    full_encoder: HwVideoTierEncoder,
+    light_encoder: HwVideoTierEncoder,
+    multithread_enabled: bool,
+}
+
+// Safety: All D3D11 / Media Foundation objects inside `HwGpuState` are accessed strictly under
+// `HwCaptureCoordinator::gpu` mutex protection with `ID3D11Multithread` enabled on the context.
+unsafe impl Send for HwGpuState {}
+
+impl Default for HwGpuState {
+    fn default() -> Self {
+        Self {
+            cached_bgra: None,
+            full_encoder: HwVideoTierEncoder::default(),
+            light_encoder: HwVideoTierEncoder::default(),
+            multithread_enabled: false,
+        }
+    }
+}
+
+impl HwGpuState {
+    fn clear(&mut self) {
+        self.full_encoder.clear();
+        self.light_encoder.clear();
+        self.cached_bgra = None;
+        self.multithread_enabled = false;
+    }
+
+    fn ensure_multithread(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext) {
+        if self.multithread_enabled {
+            return;
+        }
+        if let Ok(mt) = context
+            .cast::<ID3D11Multithread>()
+            .or_else(|_| device.cast::<ID3D11Multithread>())
+        {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        self.multithread_enabled = true;
+    }
+
+    /// Copies the latest WGC BGRA8 texture into a 1-slot VRAM-resident texture (~0.03 ms GPU,
+    /// zero CPU readback) so late joiners, PLI requests, and lazy Light-tier activations can
+    /// produce an immediate IDR keyframe even when the desktop is 100% static.
+    fn update_vram_bgra(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) {
+        let needs_alloc = !self.cached_bgra.as_ref().is_some_and(|c| {
+            c.width == width && c.height == height && c.format == format
+        });
+        if needs_alloc {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }.is_ok() {
+                if let Some(texture) = tex {
+                    self.cached_bgra = Some(CachedVramFrame {
+                        device: device.clone(),
+                        context: context.clone(),
+                        texture,
+                        width,
+                        height,
+                        format,
+                    });
+                }
+            }
+        }
+        if let Some(ref cached) = self.cached_bgra {
+            unsafe {
+                context.CopyResource(&cached.texture, src_tex);
+            }
+        }
+    }
+}
+
+fn push_encoded_units(source: &NativeVideoSource, units: &[EncodedAccessUnit]) -> usize {
+    let mut pushed = 0usize;
+    for unit in units {
+        if unit.data.is_empty() {
+            continue;
+        }
+        let frame = EncodedVideoFrame {
+            codec: EncodedVideoCodec::H264,
+            payload: &unit.data,
+            timestamp_us: unit.timestamp_us,
+            frame_type: if unit.is_keyframe {
+                EncodedFrameType::Key
+            } else {
+                EncodedFrameType::Delta
+            },
+            resolution: VideoResolution {
+                width: unit.width,
+                height: unit.height,
+            },
+            frame_metadata: None,
+        };
+        if source.capture_encoded_frame(&frame) {
+            pushed += 1;
+        }
+    }
+    pushed
+}
+
+/// Coordinates zero-copy GPU encoding across the Full tier and the lazily created Light tier,
+/// fanning out pre-encoded H.264 access units to all viewers sharing each tier.
+pub(crate) struct HwCaptureCoordinator {
+    pub(crate) full_source: NativeVideoSource,
+    pub(crate) light_source: NativeVideoSource,
+    pub(crate) full_viewers: AtomicUsize,
+    pub(crate) light_viewers: AtomicUsize,
+    pub(crate) full_bitrate_kbps: AtomicU32,
+    pub(crate) light_bitrate_kbps: AtomicU32,
+    pub(crate) full_force_keyframe: AtomicBool,
+    pub(crate) light_force_keyframe: AtomicBool,
+    full_encoder_open: AtomicBool,
+    light_encoder_open: AtomicBool,
+    full_last_encoded_ms: AtomicU64,
+    light_last_encoded_ms: AtomicU64,
+    pub(crate) keepalive_signal: Arc<KeepaliveSignal>,
+    pub(crate) encoder_badge: String,
+    gpu: Mutex<HwGpuState>,
+}
+
+impl HwCaptureCoordinator {
+    pub(crate) fn new(
+        full_source: NativeVideoSource,
+        light_source: NativeVideoSource,
+        full_bitrate_kbps: u32,
+        light_bitrate_kbps: u32,
+        keepalive_signal: Arc<KeepaliveSignal>,
+        encoder_badge: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            full_source,
+            light_source,
+            full_viewers: AtomicUsize::new(0),
+            light_viewers: AtomicUsize::new(0),
+            full_bitrate_kbps: AtomicU32::new(full_bitrate_kbps),
+            light_bitrate_kbps: AtomicU32::new(light_bitrate_kbps),
+            full_force_keyframe: AtomicBool::new(false),
+            light_force_keyframe: AtomicBool::new(false),
+            full_encoder_open: AtomicBool::new(false),
+            light_encoder_open: AtomicBool::new(false),
+            full_last_encoded_ms: AtomicU64::new(0),
+            light_last_encoded_ms: AtomicU64::new(0),
+            keepalive_signal,
+            encoder_badge,
+            gpu: Mutex::new(HwGpuState::default()),
+        })
+    }
+
+    pub(crate) fn clear(&self) {
+        self.full_encoder_open.store(false, Ordering::SeqCst);
+        self.light_encoder_open.store(false, Ordering::SeqCst);
+        self.full_last_encoded_ms.store(0, Ordering::Relaxed);
+        self.light_last_encoded_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut gpu) = self.gpu.lock() {
+            gpu.clear();
+        }
+    }
+
+    pub(crate) fn active_tier_count(&self) -> u8 {
+        let mut n = 0u8;
+        if self.full_encoder_open.load(Ordering::Relaxed)
+            && self.full_viewers.load(Ordering::Relaxed) > 0
+        {
+            n += 1;
+        }
+        if self.light_encoder_open.load(Ordering::Relaxed)
+            && self.light_viewers.load(Ordering::Relaxed) > 0
+        {
+            n += 1;
+        }
+        n
+    }
+
+    pub(crate) fn request_keyframe(&self, tier: HwVideoTier) {
+        match tier {
+            HwVideoTier::Full => self.full_force_keyframe.store(true, Ordering::Release),
+            HwVideoTier::Light => self.light_force_keyframe.store(true, Ordering::Release),
+        }
+        self.keepalive_signal.notify();
+    }
+
+    pub(crate) fn set_tier_viewers(&self, full_count: usize, light_count: usize) {
+        let prev_full = self.full_viewers.swap(full_count, Ordering::SeqCst);
+        let prev_light = self.light_viewers.swap(light_count, Ordering::SeqCst);
+        let need_wake = (prev_full == 0 && full_count > 0)
+            || (prev_light == 0 && light_count > 0)
+            || (prev_full > 0 && full_count == 0 && self.full_encoder_open.load(Ordering::Relaxed))
+            || (prev_light > 0
+                && light_count == 0
+                && self.light_encoder_open.load(Ordering::Relaxed));
+        if need_wake {
+            if prev_full == 0 && full_count > 0 {
+                self.full_force_keyframe.store(true, Ordering::Release);
+            }
+            if prev_light == 0 && light_count > 0 {
+                self.light_force_keyframe.store(true, Ordering::Release);
+            }
+            self.keepalive_signal.notify();
+        }
+    }
+
+    /// Periodic keepalive & static-screen keyframe/teardown pump called on the keepalive thread.
+    /// Lock-free when no keyframe is requested and no idle tier encoder needs teardown.
+    pub(crate) fn service_keepalive(&self, limits: &CaptureLimits, metrics: &CaptureMetrics) {
+        let full_v = self.full_viewers.load(Ordering::Relaxed);
+        let light_v = self.light_viewers.load(Ordering::Relaxed);
+
+        let full_teardown = full_v == 0 && self.full_encoder_open.load(Ordering::Relaxed);
+        let light_teardown = light_v == 0 && self.light_encoder_open.load(Ordering::Relaxed);
+
+        let full_kf = full_v > 0
+            && (self.full_force_keyframe.load(Ordering::Acquire)
+                || self.full_source.take_keyframe_request()
+                || self.full_last_encoded_ms.load(Ordering::Relaxed) == 0);
+        let light_kf = light_v > 0
+            && (self.light_force_keyframe.load(Ordering::Acquire)
+                || self.light_source.take_keyframe_request()
+                || self.light_last_encoded_ms.load(Ordering::Relaxed) == 0);
+
+        // Drain rate-control requests so libwebrtc's internal flags stay clean
+        // (tier bitrate decisions are driven per-viewer in `broadcaster.rs`).
+        let _ = self.full_source.take_rate_control_request();
+        let _ = self.light_source.take_rate_control_request();
+
+        if !full_teardown && !light_teardown && !full_kf && !light_kf {
+            return;
+        }
+
+        let Ok(mut gpu) = self.gpu.lock() else {
+            return;
+        };
+
+        if full_teardown {
+            gpu.full_encoder.clear();
+            self.full_encoder_open.store(false, Ordering::Release);
+            self.full_last_encoded_ms.store(0, Ordering::Relaxed);
+        }
+        if light_teardown {
+            gpu.light_encoder.clear();
+            self.light_encoder_open.store(false, Ordering::Release);
+            self.light_last_encoded_ms.store(0, Ordering::Relaxed);
+        }
+
+        let max_w = limits.max_width.load(Ordering::Relaxed);
+        let max_h = limits.max_height.load(Ordering::Relaxed);
+        let target_fps = limits.max_fps.load(Ordering::Relaxed).clamp(1, 120);
+        let light_fps = target_fps.min(30);
+
+        if full_kf {
+            self.full_force_keyframe.store(false, Ordering::Release);
+            let full_bps = self
+                .full_bitrate_kbps
+                .load(Ordering::Relaxed)
+                .clamp(500, 25_000)
+                * 1000;
+            let ts_us = metrics.elapsed_us();
+            let units_res = if let Some(ref cached) = gpu.cached_bgra {
+                let (full_w, full_h) =
+                    compute_scaled_dimensions(cached.width, cached.height, max_w, max_h);
+                let device = cached.device.clone();
+                let context = cached.context.clone();
+                let tex = cached.texture.clone();
+                let cw = cached.width;
+                let ch = cached.height;
+                gpu.full_encoder.encode_bgra_texture(
+                    &device, &context, &tex, cw, ch, full_w, full_h, target_fps, full_bps, ts_us,
+                    true,
+                )
+            } else if gpu.full_encoder.is_initialized() {
+                gpu.full_encoder.encode_cached_keyframe(ts_us, full_bps)
+            } else {
+                Ok(Vec::new())
+            };
+            if let Ok(units) = units_res {
+                if gpu.full_encoder.is_initialized() {
+                    self.full_encoder_open.store(true, Ordering::Release);
+                }
+                if push_encoded_units(&self.full_source, &units) > 0 {
+                    let now_ms = metrics.elapsed_ms().max(1);
+                    self.full_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                    metrics.last_frame_epoch_ms.store(now_ms, Ordering::Relaxed);
+                    if let Some(u) = units.last() {
+                        metrics.last_width.store(u.width, Ordering::Relaxed);
+                        metrics.last_height.store(u.height, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        if light_kf {
+            self.light_force_keyframe.store(false, Ordering::Release);
+            let light_bps = self
+                .light_bitrate_kbps
+                .load(Ordering::Relaxed)
+                .clamp(500, 5_000)
+                * 1000;
+            let ts_us = metrics.elapsed_us();
+            let units_res = if let Some(ref cached) = gpu.cached_bgra {
+                let (full_w, full_h) =
+                    compute_scaled_dimensions(cached.width, cached.height, max_w, max_h);
+                let (light_w, light_h) = compute_light_tier_dimensions(full_w, full_h);
+                let device = cached.device.clone();
+                let context = cached.context.clone();
+                let tex = cached.texture.clone();
+                let cw = cached.width;
+                let ch = cached.height;
+                gpu.light_encoder.encode_bgra_texture(
+                    &device, &context, &tex, cw, ch, light_w, light_h, light_fps, light_bps, ts_us,
+                    true,
+                )
+            } else if gpu.light_encoder.is_initialized() {
+                gpu.light_encoder.encode_cached_keyframe(ts_us, light_bps)
+            } else {
+                Ok(Vec::new())
+            };
+            if let Ok(units) = units_res {
+                if gpu.light_encoder.is_initialized() {
+                    self.light_encoder_open.store(true, Ordering::Release);
+                }
+                if push_encoded_units(&self.light_source, &units) > 0 {
+                    let now_ms = metrics.elapsed_ms().max(1);
+                    self.light_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum CapturePipeline {
+    Raw {
+        source: NativeVideoSource,
+        last_frame: Arc<Mutex<LastFrameCache>>,
+        active_video_viewers: Arc<AtomicUsize>,
+        staging: SharedStagingPipeline,
+    },
+    HwEncoded(Arc<HwCaptureCoordinator>),
+}
+
+impl CapturePipeline {
+    fn clear(&self) {
+        match self {
+            Self::Raw { staging, .. } => staging.clear(),
+            Self::HwEncoded(hw) => hw.clear(),
+        }
+    }
+}
+
 struct HandlerFlags {
-    source: NativeVideoSource,
+    pipeline: CapturePipeline,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
-    last_frame: Arc<Mutex<LastFrameCache>>,
-    active_video_viewers: Arc<AtomicUsize>,
-    staging: SharedStagingPipeline,
     intentional_stop: Arc<AtomicBool>,
     on_closed: OnClosedCallback,
 }
 
 struct RibbitFrameHandler {
-    source: NativeVideoSource,
+    pipeline: CapturePipeline,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
-    last_frame: Arc<Mutex<LastFrameCache>>,
-    active_video_viewers: Arc<AtomicUsize>,
-    staging: SharedStagingPipeline,
     intentional_stop: Arc<AtomicBool>,
     on_closed: OnClosedCallback,
     last_sent: Option<Instant>,
+    last_light_sent: Option<Instant>,
     last_idle_refresh: Option<Instant>,
     primed_source: bool,
     consecutive_errors: u32,
@@ -716,15 +1126,13 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
-            source: ctx.flags.source,
+            pipeline: ctx.flags.pipeline,
             limits: ctx.flags.limits,
             metrics: ctx.flags.metrics,
-            last_frame: ctx.flags.last_frame,
-            active_video_viewers: ctx.flags.active_video_viewers,
-            staging: ctx.flags.staging,
             intentional_stop: ctx.flags.intentional_stop,
             on_closed: ctx.flags.on_closed,
             last_sent: None,
+            last_light_sent: None,
             last_idle_refresh: None,
             primed_source: false,
             consecutive_errors: 0,
@@ -740,8 +1148,266 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
             return Ok(());
         }
 
+        let pipeline = self.pipeline.clone();
+        match pipeline {
+            CapturePipeline::Raw {
+                source,
+                last_frame,
+                active_video_viewers,
+                staging,
+            } => self.handle_raw_frame(
+                frame,
+                capture_control,
+                &source,
+                &last_frame,
+                &active_video_viewers,
+                &staging,
+            ),
+            CapturePipeline::HwEncoded(hw) => self.handle_hw_frame(frame, capture_control, &hw),
+        }
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.pipeline.clear();
+        if !self.intentional_stop.load(Ordering::SeqCst) {
+            (self.on_closed)();
+        }
+        Ok(())
+    }
+}
+
+impl RibbitFrameHandler {
+    fn handle_hw_frame(
+        &mut self,
+        frame: &mut Frame,
+        capture_control: InternalCaptureControl,
+        hw: &HwCaptureCoordinator,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let w = frame.width();
+        let h = frame.height();
+        if w < 2 || h < 2 {
+            return Ok(());
+        }
+
         let now = Instant::now();
-        let has_active_viewers = self.active_video_viewers.load(Ordering::Relaxed) > 0;
+        let max_w = self.limits.max_width.load(Ordering::Relaxed);
+        let max_h = self.limits.max_height.load(Ordering::Relaxed);
+        let target_fps = self.limits.max_fps.load(Ordering::Relaxed).clamp(1, 120);
+        let light_fps = target_fps.min(30);
+        let (full_w, full_h) = compute_scaled_dimensions(w, h, max_w, max_h);
+
+        // Keep raw & expected output dims fresh even during 0-viewer standby so UI never stalls at 0x0.
+        self.metrics.last_raw_width.store(w, Ordering::Relaxed);
+        self.metrics.last_raw_height.store(h, Ordering::Relaxed);
+        if self.metrics.last_width.load(Ordering::Relaxed) == 0 {
+            self.metrics.last_width.store(full_w, Ordering::Relaxed);
+            self.metrics.last_height.store(full_h, Ordering::Relaxed);
+        }
+
+        let full_viewers = hw.full_viewers.load(Ordering::Relaxed);
+        let light_viewers = hw.light_viewers.load(Ordering::Relaxed);
+
+        if full_viewers == 0 && light_viewers == 0 {
+            // Standby: tear down any open HW encode sessions and refresh 1-slot VRAM BGRA at 1 fps
+            // (0% CPU, ~0.03 ms VRAM-to-VRAM copy) so first viewer gets an instant keyframe.
+            let need_idle_copy = self
+                .last_idle_refresh
+                .is_none_or(|prev| now.duration_since(prev) >= IDLE_FRAME_REFRESH_INTERVAL);
+            let need_teardown = hw.full_encoder_open.load(Ordering::Relaxed)
+                || hw.light_encoder_open.load(Ordering::Relaxed);
+            if need_idle_copy || need_teardown {
+                if let Ok(mut gpu) = hw.gpu.lock() {
+                    gpu.ensure_multithread(frame.device(), frame.device_context());
+                    if hw.full_encoder_open.swap(false, Ordering::Release) {
+                        gpu.full_encoder.clear();
+                        hw.full_last_encoded_ms.store(0, Ordering::Relaxed);
+                    }
+                    if hw.light_encoder_open.swap(false, Ordering::Release) {
+                        gpu.light_encoder.clear();
+                        hw.light_last_encoded_ms.store(0, Ordering::Relaxed);
+                    }
+                    if need_idle_copy {
+                        gpu.update_vram_bgra(
+                            frame.device(),
+                            frame.device_context(),
+                            frame.as_raw_texture(),
+                            w,
+                            h,
+                            frame.desc().Format,
+                        );
+                        self.last_idle_refresh = Some(now);
+                        self.metrics.last_width.store(full_w, Ordering::Relaxed);
+                        self.metrics.last_height.store(full_h, Ordering::Relaxed);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let full_min_interval = Duration::from_micros((900_000 / u64::from(target_fps)).max(1));
+        let light_min_interval = Duration::from_micros((900_000 / u64::from(light_fps)).max(1));
+
+        let full_kf_pending = full_viewers > 0
+            && (hw.full_force_keyframe.load(Ordering::Acquire)
+                || hw.full_source.take_keyframe_request());
+        let light_kf_pending = light_viewers > 0
+            && (hw.light_force_keyframe.load(Ordering::Acquire)
+                || hw.light_source.take_keyframe_request());
+
+        let encode_full = full_viewers > 0
+            && (full_kf_pending
+                || self
+                    .last_sent
+                    .is_none_or(|prev| now.duration_since(prev) >= full_min_interval));
+        let encode_light = light_viewers > 0
+            && (light_kf_pending
+                || self
+                    .last_light_sent
+                    .is_none_or(|prev| now.duration_since(prev) >= light_min_interval));
+
+        if !encode_full && !encode_light {
+            return Ok(());
+        }
+
+        let now_ms = self.metrics.elapsed_ms().max(1);
+        let t_enc_start = Instant::now();
+
+        let encode_res: Result<usize, String> = (|| {
+            let Ok(mut gpu) = hw.gpu.lock() else {
+                return Ok(0);
+            };
+            let ts_us = self.metrics.elapsed_us();
+            gpu.ensure_multithread(frame.device(), frame.device_context());
+
+            // Lazily release whichever tier has zero active viewers.
+            if full_viewers == 0 && hw.full_encoder_open.swap(false, Ordering::Release) {
+                gpu.full_encoder.clear();
+                hw.full_last_encoded_ms.store(0, Ordering::Relaxed);
+            }
+            if light_viewers == 0 && hw.light_encoder_open.swap(false, Ordering::Release) {
+                gpu.light_encoder.clear();
+                hw.light_last_encoded_ms.store(0, Ordering::Relaxed);
+            }
+
+            // Keep 1-slot VRAM BGRA current for instant static-screen IDR or lazy tier activation.
+            gpu.update_vram_bgra(
+                frame.device(),
+                frame.device_context(),
+                frame.as_raw_texture(),
+                w,
+                h,
+                frame.desc().Format,
+            );
+
+            let mut pushed_total = 0usize;
+
+            if encode_full {
+                let force_kf =
+                    full_kf_pending || hw.full_force_keyframe.swap(false, Ordering::AcqRel);
+                let full_bps = hw
+                    .full_bitrate_kbps
+                    .load(Ordering::Relaxed)
+                    .clamp(500, 25_000)
+                    * 1000;
+                let units = gpu.full_encoder.encode_bgra_texture(
+                    frame.device(),
+                    frame.device_context(),
+                    frame.as_raw_texture(),
+                    w,
+                    h,
+                    full_w,
+                    full_h,
+                    target_fps,
+                    full_bps,
+                    ts_us,
+                    force_kf,
+                )?;
+                hw.full_encoder_open.store(true, Ordering::Release);
+                self.last_sent = Some(now);
+                let pushed = push_encoded_units(&hw.full_source, &units);
+                if pushed > 0 {
+                    hw.full_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                    pushed_total += pushed;
+                }
+            }
+
+            if encode_light {
+                let force_kf =
+                    light_kf_pending || hw.light_force_keyframe.swap(false, Ordering::AcqRel);
+                let (light_w, light_h) = compute_light_tier_dimensions(full_w, full_h);
+                let light_bps = hw
+                    .light_bitrate_kbps
+                    .load(Ordering::Relaxed)
+                    .clamp(500, 5_000)
+                    * 1000;
+                let units = gpu.light_encoder.encode_bgra_texture(
+                    frame.device(),
+                    frame.device_context(),
+                    frame.as_raw_texture(),
+                    w,
+                    h,
+                    light_w,
+                    light_h,
+                    light_fps,
+                    light_bps,
+                    ts_us,
+                    force_kf,
+                )?;
+                hw.light_encoder_open.store(true, Ordering::Release);
+                self.last_light_sent = Some(now);
+                let pushed = push_encoded_units(&hw.light_source, &units);
+                if pushed > 0 {
+                    hw.light_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                    pushed_total += pushed;
+                }
+            }
+
+            Ok(pushed_total)
+        })();
+
+        match encode_res {
+            Ok(pushed) => {
+                self.consecutive_errors = 0;
+                if pushed > 0 {
+                    let t_enc = t_enc_start.elapsed();
+                    self.metrics.last_width.store(full_w, Ordering::Relaxed);
+                    self.metrics.last_height.store(full_h, Ordering::Relaxed);
+                    self.metrics
+                        .last_frame_epoch_ms
+                        .store(now_ms, Ordering::Relaxed);
+                    self.metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .yuv_total_us
+                        .fetch_add(t_enc.as_micros() as u64, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                // Transient GPU/TDR/UAC errors: clear encoders so the next frame re-initializes.
+                hw.clear();
+                self.consecutive_errors += 1;
+                if self.consecutive_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
+                    capture_control.stop();
+                    if !self.intentional_stop.swap(true, Ordering::SeqCst) {
+                        (self.on_closed)();
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_raw_frame(
+        &mut self,
+        frame: &mut Frame,
+        capture_control: InternalCaptureControl,
+        source: &NativeVideoSource,
+        last_frame: &Mutex<LastFrameCache>,
+        active_video_viewers: &AtomicUsize,
+        staging: &SharedStagingPipeline,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let now = Instant::now();
+        let has_active_viewers = active_video_viewers.load(Ordering::Relaxed) > 0;
         let is_idle_refresh = if has_active_viewers {
             let target_fps = self.limits.max_fps.load(Ordering::Relaxed).clamp(1, 120);
             // Apply a slight 10% tolerance so a 60 Hz monitor (~16.67 ms) never drops every
@@ -799,7 +1465,7 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
         }
 
         let readback_outcome: windows::core::Result<Option<ConvertedFrame>> = (|| {
-            let Ok(mut pipe) = self.staging.inner.lock() else {
+            let Ok(mut pipe) = staging.inner.lock() else {
                 return Ok(None);
             };
             pipe.ensure_ring(
@@ -834,7 +1500,7 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
                 // Single-frame prime, 1 fps idle refresh, or non-multithread fallback:
                 // read back immediately with no pending slot so `last_frame` updates right away.
                 pipe.pending = None;
-                self.staging
+                staging
                     .pending_copied_epoch_ms
                     .store(0, Ordering::Release);
                 pipe.write_idx = (write_idx + 1) % STAGING_RING_LEN;
@@ -862,14 +1528,13 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
                     captured_timestamp_us: captured_us,
                     copied_at: now,
                 });
-                let prev_epoch = self
-                    .staging
+                let prev_epoch = staging
                     .pending_copied_epoch_ms
                     .swap(captured_epoch_ms, Ordering::Release);
                 if prev_epoch == 0 {
                     // Transitioned idle -> pending: wake keepalive immediately so a single click
                     // or keystroke flushes after 40 ms instead of waiting up to 500 ms.
-                    self.staging.keepalive_signal.notify();
+                    staging.keepalive_signal.notify();
                 }
                 pipe.write_idx = (write_idx + 1) % STAGING_RING_LEN;
 
@@ -913,7 +1578,7 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
                 self.consecutive_errors += 1;
                 if self.consecutive_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
                     capture_control.stop();
-                    self.staging.clear();
+                    staging.clear();
                     if !self.intentional_stop.swap(true, Ordering::SeqCst) {
                         (self.on_closed)();
                     }
@@ -923,12 +1588,12 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
         };
 
         let should_push = !is_idle_refresh || !self.primed_source;
-        let delivered = if let Ok(mut cached) = self.last_frame.lock() {
+        let delivered = if let Ok(mut cached) = last_frame.lock() {
             cached.commit_frame(
                 converted.seq,
                 converted.timestamp_us,
                 converted.buffer,
-                should_push.then_some(&self.source),
+                should_push.then_some(source),
             )
         } else {
             false
@@ -963,19 +1628,11 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
 
         Ok(())
     }
-
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.staging.clear();
-        if !self.intentional_stop.load(Ordering::SeqCst) {
-            (self.on_closed)();
-        }
-        Ok(())
-    }
 }
 
 pub struct CaptureSession {
     control: Option<CaptureControl<RibbitFrameHandler, Box<dyn std::error::Error + Send + Sync>>>,
-    staging: SharedStagingPipeline,
+    pipeline: CapturePipeline,
     intentional_stop: Arc<AtomicBool>,
 }
 
@@ -1014,18 +1671,15 @@ fn resolve_wgc_capabilities(
 }
 
 impl CaptureSession {
-    pub fn start(
+    pub(crate) fn start(
         target: &ResolvedCaptureTarget,
-        source: NativeVideoSource,
+        pipeline: CapturePipeline,
         limits: CaptureLimits,
         metrics: CaptureMetrics,
-        last_frame: Arc<Mutex<LastFrameCache>>,
-        active_video_viewers: Arc<AtomicUsize>,
-        staging: SharedStagingPipeline,
         on_closed: OnClosedCallback,
     ) -> Result<Self, String> {
         ensure_process_winrt_mta();
-        staging.clear();
+        pipeline.clear();
         let target_fps = limits.max_fps.load(Ordering::Relaxed).clamp(1, 120);
         // Set WGC minimum update interval slightly below target frame interval so
         // software pacing owns exact target FPS and live FPS upgrades work cleanly.
@@ -1035,12 +1689,9 @@ impl CaptureSession {
         let intentional_stop = Arc::new(AtomicBool::new(false));
 
         let flags = HandlerFlags {
-            source,
+            pipeline: pipeline.clone(),
             limits,
             metrics,
-            last_frame,
-            active_video_viewers,
-            staging: staging.clone(),
             intentional_stop: Arc::clone(&intentional_stop),
             on_closed,
         };
@@ -1080,7 +1731,7 @@ impl CaptureSession {
 
         Ok(Self {
             control: Some(control),
-            staging,
+            pipeline,
             intentional_stop,
         })
     }
@@ -1094,8 +1745,8 @@ impl CaptureSession {
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }
-        // Release D3D11 staging textures and scratch I420Buffer immediately once WGC stops.
-        self.staging.clear();
+        // Release D3D11 staging textures / GPU encoders immediately once WGC stops.
+        self.pipeline.clear();
     }
 }
 
@@ -1121,6 +1772,15 @@ mod tests {
         assert_eq!(compute_scaled_dimensions(3440, 1440, 1920, 1080), (1920, 802));
         // Native (0 = no downscale)
         assert_eq!(compute_scaled_dimensions(2560, 1440, 0, 0), (2560, 1440));
+    }
+
+    #[test]
+    fn light_tier_dimensions_scale_down_cleanly_for_high_and_low_res() {
+        assert_eq!(compute_light_tier_dimensions(3840, 2160), (1280, 720));
+        assert_eq!(compute_light_tier_dimensions(2560, 1440), (1280, 720));
+        assert_eq!(compute_light_tier_dimensions(1920, 1080), (1280, 720));
+        assert_eq!(compute_light_tier_dimensions(1280, 720), (852, 480));
+        assert_eq!(compute_light_tier_dimensions(640, 360), (640, 360));
     }
 
     #[test]

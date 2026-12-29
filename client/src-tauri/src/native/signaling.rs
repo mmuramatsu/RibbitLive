@@ -158,6 +158,7 @@ pub struct NativeViewerStats {
     pub is_hardware_encoder: bool,
     pub rtt_ms: Option<u32>,
     pub quality_limitation: String,
+    pub tier: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +175,8 @@ pub struct NativeBroadcastStats {
     pub active_video_viewers: usize,
     pub encoder_implementation: String,
     pub is_hardware_encoder: bool,
+    pub hw_single_encode: bool,
+    pub active_hw_tiers: u8,
     pub total_bitrate_kbps: u32,
     pub viewers: Vec<NativeViewerStats>,
 }
@@ -192,6 +195,8 @@ impl NativeBroadcastStats {
             active_video_viewers: 0,
             encoder_implementation: String::new(),
             is_hardware_encoder: false,
+            hw_single_encode: false,
+            active_hw_tiers: 0,
             total_bitrate_kbps: 0,
             viewers: Vec::new(),
         }
