@@ -157,6 +157,21 @@ function enhanceOpusSdp(sdp: string): string {
   });
 }
 
+function streamStatsEqual(a: StreamStats | null, b: StreamStats): boolean {
+  if (!a) return false;
+  return (
+    a.width === b.width &&
+    a.height === b.height &&
+    a.fps === b.fps &&
+    a.bitrateKbps === b.bitrateKbps &&
+    a.hasAudioTrack === b.hasAudioTrack &&
+    a.audioBitrateKbps === b.audioBitrateKbps &&
+    a.audioPacketsReceived === b.audioPacketsReceived &&
+    a.rttMs === b.rttMs &&
+    a.connectionState === b.connectionState
+  );
+}
+
 /**
  * Manages Selective P2P Mesh WebRTC connections (SRS Section 1.3, 3.2, 3.3):
  * - Broadcaster side: creates an outbound RTCPeerConnection ONLY when a viewer
@@ -187,6 +202,8 @@ export class WebRTCManager {
   private nativeSourceTitle: string | null = null;
   private nativeUnlisten: UnlistenFn | null = null;
   private nativeStatsTimer: number | null = null;
+  private nativeStatsVisibilityHandler: (() => void) | null = null;
+  private nativeStatsFetchedIdle = false;
 
   // Viewer state
   private watchingBroadcasterId: string | null = null;
@@ -194,6 +211,8 @@ export class WebRTCManager {
   private remoteStream: MediaStream | null = null;
   private earlyInboundCandidates = new Map<string, IceCandidatePayload[]>();
   private statsTimer: number | null = null;
+  private statsVisibilityHandler: (() => void) | null = null;
+  private lastEmittedStreamStats: StreamStats | null = null;
   private lastVideoBytes = 0;
   private lastVideoTimestamp = 0;
   private lastAudioBytes = 0;
@@ -271,23 +290,63 @@ export class WebRTCManager {
     }));
   }
 
+  private async pollNativeBroadcastStats(force = false): Promise<void> {
+    if (!this.nativeActive) {
+      this.stopNativeStatsPolling();
+      return;
+    }
+    if (!force && typeof document !== 'undefined' && document.hidden) {
+      return;
+    }
+    if (!force && this.nativeViewerCount === 0 && this.nativeStatsFetchedIdle) {
+      return;
+    }
+    try {
+      const stats = await getNativeBroadcastStats();
+      if (!this.nativeActive) return;
+      this.nativeStatsFetchedIdle = stats.viewerCount === 0;
+      this.callbacks.onBroadcastStatsChange?.(stats.isActive ? stats : null);
+    } catch {
+      // Ignore transient stats polling errors while stopping
+    }
+  }
+
   private startNativeStatsPolling(): void {
     this.stopNativeStatsPolling();
-    const poll = async () => {
-      if (!this.nativeActive) {
-        this.stopNativeStatsPolling();
-        return;
+    this.nativeStatsFetchedIdle = false;
+
+    const scheduleTimer = () => {
+      if (this.nativeStatsTimer !== null) {
+        window.clearInterval(this.nativeStatsTimer);
+        this.nativeStatsTimer = null;
       }
-      try {
-        const stats = await getNativeBroadcastStats();
-        if (!this.nativeActive) return;
-        this.callbacks.onBroadcastStatsChange?.(stats.isActive ? stats : null);
-      } catch {
-        // Ignore transient stats polling errors while stopping
+      if (!this.nativeActive) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      this.nativeStatsTimer = window.setInterval(() => {
+        void this.pollNativeBroadcastStats(false);
+      }, 3000);
+    };
+
+    const handleVisibility = () => {
+      if (!this.nativeActive) return;
+      if (document.hidden) {
+        if (this.nativeStatsTimer !== null) {
+          window.clearInterval(this.nativeStatsTimer);
+          this.nativeStatsTimer = null;
+        }
+      } else {
+        void this.pollNativeBroadcastStats(this.nativeViewerCount > 0 || !this.nativeStatsFetchedIdle);
+        scheduleTimer();
       }
     };
-    void poll();
-    this.nativeStatsTimer = window.setInterval(() => void poll(), 1500);
+
+    if (typeof document !== 'undefined') {
+      this.nativeStatsVisibilityHandler = handleVisibility;
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
+    void this.pollNativeBroadcastStats(true);
+    scheduleTimer();
   }
 
   private stopNativeStatsPolling(): void {
@@ -295,6 +354,11 @@ export class WebRTCManager {
       window.clearInterval(this.nativeStatsTimer);
       this.nativeStatsTimer = null;
     }
+    if (this.nativeStatsVisibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.nativeStatsVisibilityHandler);
+      this.nativeStatsVisibilityHandler = null;
+    }
+    this.nativeStatsFetchedIdle = false;
     this.callbacks.onBroadcastStatsChange?.(null);
   }
 
@@ -339,7 +403,9 @@ export class WebRTCManager {
             .then((count) => {
               if (!this.nativeActive) return;
               this.nativeViewerCount = count;
+              this.nativeStatsFetchedIdle = false;
               this.notifySharingState();
+              void this.pollNativeBroadcastStats(true);
             })
             .catch(() => {});
         }
@@ -461,7 +527,9 @@ export class WebRTCManager {
       this.nativeHasAudio = result.hasAudio;
       this.localAudioLabel = result.audioLabel;
       this.captureSurface = result.sourceKind === 'window' ? 'window' : 'monitor';
+      this.nativeStatsFetchedIdle = false;
       this.notifySharingState();
+      void this.pollNativeBroadcastStats(true);
 
       if (result.audioWarning) {
         this.callbacks.onError(result.audioWarning);
@@ -478,6 +546,8 @@ export class WebRTCManager {
     if (!this.nativeActive) return;
     try {
       await invokeUpdateNativeQuality(options);
+      this.nativeStatsFetchedIdle = false;
+      void this.pollNativeBroadcastStats(true);
     } catch (err) {
       console.warn('[Ribbit Live] updateNativeQuality failed:', err);
     }
@@ -1145,7 +1215,9 @@ export class WebRTCManager {
         const count = await addNativeViewer(viewerId);
         if (!this.nativeActive) return;
         this.nativeViewerCount = count;
+        this.nativeStatsFetchedIdle = false;
         this.notifySharingState();
+        void this.pollNativeBroadcastStats(true);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to connect viewer.';
         this.callbacks.onError(message);
@@ -1259,7 +1331,9 @@ export class WebRTCManager {
         .then((count) => {
           if (!this.nativeActive) return;
           this.nativeViewerCount = count;
+          this.nativeStatsFetchedIdle = false;
           this.notifySharingState();
+          void this.pollNativeBroadcastStats(true);
         })
         .catch(() => {});
       return;
@@ -1577,6 +1651,7 @@ export class WebRTCManager {
 
   private startStatsPolling(pc: RTCPeerConnection): void {
     this.stopStatsPolling();
+    this.lastEmittedStreamStats = null;
     this.lastVideoBytes = 0;
     this.lastVideoTimestamp = 0;
     this.lastAudioBytes = 0;
@@ -1585,6 +1660,9 @@ export class WebRTCManager {
     const poll = async () => {
       if (this.inboundSlot?.pc !== pc) {
         this.stopStatsPolling();
+        return;
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
         return;
       }
 
@@ -1647,7 +1725,7 @@ export class WebRTCManager {
           this.remoteStream?.getAudioTracks().some((track) => track.readyState === 'live'),
         );
 
-        this.callbacks.onStreamStatsChange({
+        const nextStats: StreamStats = {
           width,
           height,
           fps,
@@ -1657,14 +1735,52 @@ export class WebRTCManager {
           audioPacketsReceived,
           rttMs,
           connectionState: pc.connectionState,
-        });
+        };
+
+        if (!streamStatsEqual(this.lastEmittedStreamStats, nextStats)) {
+          this.lastEmittedStreamStats = nextStats;
+          this.callbacks.onStreamStatsChange(nextStats);
+        }
       } catch {
         // Ignore transient stats errors while tearing down
       }
     };
 
+    const scheduleTimer = () => {
+      if (this.statsTimer !== null) {
+        window.clearInterval(this.statsTimer);
+        this.statsTimer = null;
+      }
+      if (this.inboundSlot?.pc !== pc) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      this.statsTimer = window.setInterval(() => void poll(), 2000);
+    };
+
+    const handleVisibility = () => {
+      if (this.inboundSlot?.pc !== pc) return;
+      if (document.hidden) {
+        if (this.statsTimer !== null) {
+          window.clearInterval(this.statsTimer);
+          this.statsTimer = null;
+        }
+      } else {
+        // Reset byte/timestamp baselines so bitrate delta is not distorted across hidden time.
+        this.lastVideoBytes = 0;
+        this.lastVideoTimestamp = 0;
+        this.lastAudioBytes = 0;
+        this.lastAudioTimestamp = 0;
+        void poll();
+        scheduleTimer();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      this.statsVisibilityHandler = handleVisibility;
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+
     void poll();
-    this.statsTimer = window.setInterval(() => void poll(), 1000);
+    scheduleTimer();
   }
 
   private stopStatsPolling(): void {
@@ -1672,6 +1788,11 @@ export class WebRTCManager {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;
     }
+    if (this.statsVisibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.statsVisibilityHandler);
+      this.statsVisibilityHandler = null;
+    }
+    this.lastEmittedStreamStats = null;
     this.lastVideoBytes = 0;
     this.lastVideoTimestamp = 0;
     this.lastAudioBytes = 0;

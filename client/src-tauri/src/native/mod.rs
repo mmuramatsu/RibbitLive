@@ -13,7 +13,7 @@ mod imp {
     use tauri::{AppHandle, Emitter};
     use tokio::sync::Mutex;
 
-    use super::broadcaster::{EventSink, NativeBroadcaster};
+    use super::broadcaster::{collect_viewer_stats_parallel, EventSink, NativeBroadcaster};
     use super::signaling::{
         CaptureSource, NativeAudioChoice, NativeAudioStatus, NativeBroadcastStats,
         NativeChangeSourceOptions, NativeIceCandidateDto, NativeQualityOptions, NativeStartOptions,
@@ -144,8 +144,16 @@ mod imp {
     pub async fn native_get_stats(
         state: tauri::State<'_, NativeBroadcastState>,
     ) -> Result<NativeBroadcastStats, String> {
+        let snapshot = {
+            let mut broadcaster = state.inner.lock().await;
+            broadcaster.prepare_stats_snapshot()
+        };
+        let Some((header, targets)) = snapshot else {
+            return Ok(NativeBroadcastStats::inactive());
+        };
+        let raw_viewers = collect_viewer_stats_parallel(targets).await;
         let mut broadcaster = state.inner.lock().await;
-        Ok(broadcaster.get_stats().await)
+        Ok(broadcaster.finalize_stats(header, raw_viewers))
     }
 }
 
@@ -254,20 +262,7 @@ mod imp {
     pub async fn native_get_stats(
         _state: tauri::State<'_, NativeBroadcastState>,
     ) -> Result<NativeBroadcastStats, String> {
-        Ok(NativeBroadcastStats {
-            is_active: false,
-            source_title: String::new(),
-            capture_width: 0,
-            capture_height: 0,
-            capture_fps: 0.0,
-            readback_ms: 0.0,
-            yuv_ms: 0.0,
-            viewer_count: 0,
-            encoder_implementation: String::new(),
-            is_hardware_encoder: false,
-            total_bitrate_kbps: 0,
-            viewers: Vec::new(),
-        })
+        Ok(NativeBroadcastStats::inactive())
     }
 }
 

@@ -177,6 +177,25 @@ pub struct NativeBroadcastStats {
     pub viewers: Vec<NativeViewerStats>,
 }
 
+impl NativeBroadcastStats {
+    pub fn inactive() -> Self {
+        Self {
+            is_active: false,
+            source_title: String::new(),
+            capture_width: 0,
+            capture_height: 0,
+            capture_fps: 0.0,
+            readback_ms: 0.0,
+            yuv_ms: 0.0,
+            viewer_count: 0,
+            encoder_implementation: String::new(),
+            is_hardware_encoder: false,
+            total_bitrate_kbps: 0,
+            viewers: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum NativeSignalEvent {

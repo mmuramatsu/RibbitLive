@@ -430,6 +430,112 @@ impl Drop for NativeBroadcaster {
     }
 }
 
+pub(crate) struct StatsHeader {
+    source_title: String,
+    capture_width: u32,
+    capture_height: u32,
+    capture_fps: f64,
+    readback_ms: f64,
+    yuv_ms: f64,
+}
+
+pub(crate) struct RawViewerStats {
+    viewer_id: String,
+    state: String,
+    width: u32,
+    height: u32,
+    fps: f64,
+    bytes_sent: Option<u64>,
+    sampled_at: Instant,
+    target_bitrate_kbps: u32,
+    encoder_implementation: String,
+    is_hardware_encoder: bool,
+    rtt_ms: Option<u32>,
+    quality_limitation: String,
+}
+
+async fn sample_single_viewer_stats(viewer_id: String, pc: PeerConnection) -> RawViewerStats {
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 0.0f64;
+    let mut bytes_sent: Option<u64> = None;
+    let mut target_bitrate_kbps = 0u32;
+    let mut encoder_impl = String::new();
+    let mut is_hw = false;
+    let mut rtt_ms: Option<u32> = None;
+    let mut quality_lim = "none".to_string();
+    let mut sampled_at = Instant::now();
+
+    if let Ok(stats) = pc.get_stats().await {
+        sampled_at = Instant::now();
+        for st in stats {
+            match st {
+                RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
+                    bytes_sent = Some(o.sent.bytes_sent);
+                    width = o.outbound.frame_width;
+                    height = o.outbound.frame_height;
+                    fps = o.outbound.frames_per_second;
+                    target_bitrate_kbps = (o.outbound.target_bitrate / 1000.0).round() as u32;
+                    encoder_impl = o.outbound.encoder_implementation;
+                    is_hw = o.outbound.power_efficient_encoder;
+                    quality_lim =
+                        format_quality_limitation(o.outbound.quality_limitation_reason).to_string();
+                }
+                RtcStats::CandidatePair(cp)
+                    if cp.candidate_pair.state == Some(IceCandidatePairState::Succeeded)
+                        && cp.candidate_pair.current_round_trip_time > 0.0 =>
+                {
+                    rtt_ms = Some(
+                        (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    RawViewerStats {
+        viewer_id,
+        state: format_pc_state(pc.connection_state()).to_string(),
+        width,
+        height,
+        fps,
+        bytes_sent,
+        sampled_at,
+        target_bitrate_kbps,
+        encoder_implementation: encoder_impl,
+        is_hardware_encoder: is_hw,
+        rtt_ms,
+        quality_limitation: quality_lim,
+    }
+}
+
+/// Queries `pc.get_stats()` concurrently across all viewers without holding the broadcaster lock.
+pub(crate) async fn collect_viewer_stats_parallel(
+    targets: Vec<(String, PeerConnection)>,
+) -> Vec<RawViewerStats> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    if targets.len() == 1 {
+        let (viewer_id, pc) = targets.into_iter().next().unwrap();
+        return vec![sample_single_viewer_stats(viewer_id, pc).await];
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (viewer_id, pc) in targets {
+        join_set.spawn(sample_single_viewer_stats(viewer_id, pc));
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(item) = joined {
+            results.push(item);
+        }
+    }
+    results
+}
+
 impl NativeBroadcaster {
     fn ensure_factory(&mut self) -> PeerConnectionFactory {
         if let Some(ref factory) = self.factory {
@@ -1071,23 +1177,12 @@ impl NativeBroadcaster {
         }
     }
 
-    pub async fn get_stats(&mut self) -> NativeBroadcastStats {
-        let Some(session) = self.session.as_mut() else {
-            return NativeBroadcastStats {
-                is_active: false,
-                source_title: String::new(),
-                capture_width: 0,
-                capture_height: 0,
-                capture_fps: 0.0,
-                readback_ms: 0.0,
-                yuv_ms: 0.0,
-                viewer_count: 0,
-                encoder_implementation: String::new(),
-                is_hardware_encoder: false,
-                total_bitrate_kbps: 0,
-                viewers: Vec::new(),
-            };
-        };
+    /// Phase 1 of lock-free stats collection: snapshots capture metrics and clones viewer
+    /// `PeerConnection` handles so the caller can release the mutex before awaiting `get_stats()`.
+    pub(crate) fn prepare_stats_snapshot(
+        &mut self,
+    ) -> Option<(StatsHeader, Vec<(String, PeerConnection)>)> {
+        let session = self.session.as_mut()?;
 
         let now = Instant::now();
         let dt_cap = now
@@ -1116,94 +1211,105 @@ impl NativeBroadcaster {
         session.last_yuv_us = cur_yuv_us;
         session.last_stats_sample_at = now;
 
-        let mut viewers_stats = Vec::with_capacity(session.viewers.len());
-        let mut total_bitrate_kbps = 0u32;
-        let mut primary_encoder = String::new();
-        let mut primary_hw = false;
-
-        for (viewer_id, slot) in session.viewers.iter_mut() {
-            let mut width = 0u32;
-            let mut height = 0u32;
-            let mut fps = 0.0f64;
-            let mut bitrate_kbps = 0u32;
-            let mut target_bitrate_kbps = 0u32;
-            let mut encoder_impl = String::new();
-            let mut is_hw = false;
-            let mut rtt_ms: Option<u32> = None;
-            let mut quality_lim = "none".to_string();
-
-            if let Ok(stats) = slot.pc.get_stats().await {
-                for st in stats {
-                    match st {
-                        RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
-                            let sample_now = Instant::now();
-                            let dt = sample_now
-                                .duration_since(slot.last_stats_at)
-                                .as_secs_f64()
-                                .max(0.001);
-                            let db = o.sent.bytes_sent.saturating_sub(slot.last_bytes_sent);
-                            bitrate_kbps = ((db as f64 * 8.0) / dt / 1000.0).round() as u32;
-                            slot.last_bytes_sent = o.sent.bytes_sent;
-                            slot.last_stats_at = sample_now;
-
-                            width = o.outbound.frame_width;
-                            height = o.outbound.frame_height;
-                            fps = o.outbound.frames_per_second;
-                            target_bitrate_kbps = (o.outbound.target_bitrate / 1000.0).round() as u32;
-                            encoder_impl = o.outbound.encoder_implementation;
-                            is_hw = o.outbound.power_efficient_encoder;
-                            quality_lim =
-                                format_quality_limitation(o.outbound.quality_limitation_reason)
-                                    .to_string();
-                        }
-                        RtcStats::CandidatePair(cp)
-                            if cp.candidate_pair.state == Some(IceCandidatePairState::Succeeded)
-                                && cp.candidate_pair.current_round_trip_time > 0.0 =>
-                        {
-                            rtt_ms = Some(
-                                (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32,
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            if primary_encoder.is_empty() && !encoder_impl.is_empty() {
-                primary_encoder = encoder_impl.clone();
-                primary_hw = is_hw;
-            }
-            total_bitrate_kbps = total_bitrate_kbps.saturating_add(bitrate_kbps);
-
-            viewers_stats.push(NativeViewerStats {
-                viewer_id: viewer_id.clone(),
-                state: format_pc_state(slot.pc.connection_state()).to_string(),
-                width,
-                height,
-                fps,
-                bitrate_kbps,
-                target_bitrate_kbps,
-                encoder_implementation: encoder_impl,
-                is_hardware_encoder: is_hw,
-                rtt_ms,
-                quality_limitation: quality_lim,
-            });
-        }
-
-        NativeBroadcastStats {
-            is_active: true,
+        let header = StatsHeader {
             source_title: session.source_title.clone(),
             capture_width: session.metrics.last_width.load(Ordering::Relaxed),
             capture_height: session.metrics.last_height.load(Ordering::Relaxed),
             capture_fps,
             readback_ms,
             yuv_ms,
+        };
+
+        let targets = session
+            .viewers
+            .iter()
+            .map(|(viewer_id, slot)| (viewer_id.clone(), slot.pc.clone()))
+            .collect();
+
+        Some((header, targets))
+    }
+
+    /// Phase 3 of lock-free stats collection: updates per-viewer byte deltas and assembles
+    /// `NativeBroadcastStats` after parallel `get_stats()` calls complete.
+    pub(crate) fn finalize_stats(
+        &mut self,
+        header: StatsHeader,
+        mut raw_viewers: Vec<RawViewerStats>,
+    ) -> NativeBroadcastStats {
+        let Some(session) = self.session.as_mut() else {
+            return NativeBroadcastStats::inactive();
+        };
+
+        raw_viewers.sort_by(|a, b| a.viewer_id.cmp(&b.viewer_id));
+
+        let mut viewers_stats = Vec::with_capacity(raw_viewers.len());
+        let mut total_bitrate_kbps = 0u32;
+        let mut primary_encoder = String::new();
+        let mut primary_hw = false;
+
+        for raw in raw_viewers {
+            let Some(slot) = session.viewers.get_mut(&raw.viewer_id) else {
+                continue;
+            };
+
+            let bitrate_kbps = if let Some(bytes_sent) = raw.bytes_sent {
+                let dt = raw
+                    .sampled_at
+                    .duration_since(slot.last_stats_at)
+                    .as_secs_f64()
+                    .max(0.001);
+                let db = bytes_sent.saturating_sub(slot.last_bytes_sent);
+                slot.last_bytes_sent = bytes_sent;
+                slot.last_stats_at = raw.sampled_at;
+                ((db as f64 * 8.0) / dt / 1000.0).round() as u32
+            } else {
+                0
+            };
+
+            if primary_encoder.is_empty() && !raw.encoder_implementation.is_empty() {
+                primary_encoder = raw.encoder_implementation.clone();
+                primary_hw = raw.is_hardware_encoder;
+            }
+            total_bitrate_kbps = total_bitrate_kbps.saturating_add(bitrate_kbps);
+
+            viewers_stats.push(NativeViewerStats {
+                viewer_id: raw.viewer_id,
+                state: raw.state,
+                width: raw.width,
+                height: raw.height,
+                fps: raw.fps,
+                bitrate_kbps,
+                target_bitrate_kbps: raw.target_bitrate_kbps,
+                encoder_implementation: raw.encoder_implementation,
+                is_hardware_encoder: raw.is_hardware_encoder,
+                rtt_ms: raw.rtt_ms,
+                quality_limitation: raw.quality_limitation,
+            });
+        }
+
+        NativeBroadcastStats {
+            is_active: true,
+            source_title: header.source_title,
+            capture_width: header.capture_width,
+            capture_height: header.capture_height,
+            capture_fps: header.capture_fps,
+            readback_ms: header.readback_ms,
+            yuv_ms: header.yuv_ms,
             viewer_count: session.viewers.len(),
             encoder_implementation: primary_encoder,
             is_hardware_encoder: primary_hw,
             total_bitrate_kbps,
             viewers: viewers_stats,
         }
+    }
+
+    #[cfg(test)]
+    pub async fn get_stats(&mut self) -> NativeBroadcastStats {
+        let Some((header, targets)) = self.prepare_stats_snapshot() else {
+            return NativeBroadcastStats::inactive();
+        };
+        let raw_viewers = collect_viewer_stats_parallel(targets).await;
+        self.finalize_stats(header, raw_viewers)
     }
 }
 
