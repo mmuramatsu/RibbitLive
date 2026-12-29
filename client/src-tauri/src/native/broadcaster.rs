@@ -199,6 +199,7 @@ struct ViewerSlot {
     visible: bool,
     requested_max_width: Option<u32>,
     requested_max_height: Option<u32>,
+    applied_scale: f64,
     last_bytes_sent: u64,
     last_stats_at: Instant,
 }
@@ -442,22 +443,36 @@ pub(crate) fn compute_viewer_scale_down(
     1.0
 }
 
-fn current_capture_output_dims(session: &BroadcastSession) -> (u32, u32) {
-    let max_w = session.limits.max_width.load(Ordering::Relaxed);
-    let max_h = session.limits.max_height.load(Ordering::Relaxed);
-    let expected = compute_scaled_dimensions(
-        session.source_width.max(64),
-        session.source_height.max(64),
-        max_w,
-        max_h,
-    );
-    let measured_w = session.metrics.last_width.load(Ordering::Relaxed);
-    let measured_h = session.metrics.last_height.load(Ordering::Relaxed);
-    if measured_w > 0 && measured_h > 0 && measured_w <= expected.0 && measured_h <= expected.1 {
-        (measured_w, measured_h)
+pub(crate) fn resolve_capture_output_dims(
+    initial_source_w: u32,
+    initial_source_h: u32,
+    live_raw_w: u32,
+    live_raw_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32) {
+    let raw_w = if live_raw_w > 0 {
+        live_raw_w
     } else {
-        expected
-    }
+        initial_source_w
+    };
+    let raw_h = if live_raw_h > 0 {
+        live_raw_h
+    } else {
+        initial_source_h
+    };
+    compute_scaled_dimensions(raw_w.max(64), raw_h.max(64), max_w, max_h)
+}
+
+fn current_capture_output_dims(session: &BroadcastSession) -> (u32, u32) {
+    resolve_capture_output_dims(
+        session.source_width,
+        session.source_height,
+        session.metrics.last_raw_width.load(Ordering::Relaxed),
+        session.metrics.last_raw_height.load(Ordering::Relaxed),
+        session.limits.max_width.load(Ordering::Relaxed),
+        session.limits.max_height.load(Ordering::Relaxed),
+    )
 }
 
 fn sync_active_video_viewers(session: &BroadcastSession) {
@@ -467,8 +482,16 @@ fn sync_active_video_viewers(session: &BroadcastSession) {
         .store(visible_count, Ordering::SeqCst);
 }
 
+fn apply_pc_bitrate(pc: &PeerConnection, bitrate_kbps: u32) {
+    let bitrate_bps = u64::from(bitrate_kbps.clamp(500, 25_000)) * 1000;
+    let _ = pc.set_bitrate(BitrateSettings {
+        min_bitrate_bps: Some(300_000.min(bitrate_bps)),
+        start_bitrate_bps: Some((bitrate_bps / 2).max(500_000).min(bitrate_bps)),
+        max_bitrate_bps: Some(bitrate_bps),
+    });
+}
+
 fn apply_video_sender_params(
-    pc: &PeerConnection,
     sender: &RtpSender,
     bitrate_kbps: u32,
     max_fps: u32,
@@ -487,12 +510,6 @@ fn apply_video_sender_params(
         enc.scale_resolution_down_by = Some(scale);
     }
     let _ = sender.set_parameters(params);
-
-    let _ = pc.set_bitrate(BitrateSettings {
-        min_bitrate_bps: Some(300_000.min(bitrate_bps)),
-        start_bitrate_bps: Some((bitrate_bps / 2).max(500_000).min(bitrate_bps)),
-        max_bitrate_bps: Some(bitrate_bps),
-    });
 }
 
 pub struct NativeBroadcaster {
@@ -958,6 +975,7 @@ impl NativeBroadcaster {
             session.limits.max_fps.store(fps.clamp(1, 120), Ordering::Relaxed);
         }
 
+        let prev_bitrate = session.bitrate_kbps;
         if let Some(hint) = opts.content_hint {
             session.content_hint = hint;
         }
@@ -972,6 +990,8 @@ impl NativeBroadcaster {
         }
         session.metrics.last_width.store(0, Ordering::Relaxed);
         session.metrics.last_height.store(0, Ordering::Relaxed);
+        session.metrics.last_raw_width.store(0, Ordering::Relaxed);
+        session.metrics.last_raw_height.store(0, Ordering::Relaxed);
         if let Ok(mut cached) = session.last_frame.lock() {
             *cached = None;
         }
@@ -1013,15 +1033,16 @@ impl NativeBroadcaster {
 
         // Update bitrate / FPS / degradation / per-viewer scaling across all connected viewers live.
         let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
-        for slot in session.viewers.values() {
+        let bitrate_changed = session.bitrate_kbps != prev_bitrate;
+        for slot in session.viewers.values_mut() {
             let scale = compute_viewer_scale_down(
                 out_w,
                 out_h,
                 slot.requested_max_width,
                 slot.requested_max_height,
             );
+            slot.applied_scale = scale;
             apply_video_sender_params(
-                &slot.pc,
                 &slot.video_sender,
                 session.bitrate_kbps,
                 max_fps,
@@ -1029,6 +1050,9 @@ impl NativeBroadcaster {
                 slot.visible,
                 scale,
             );
+            if bitrate_changed {
+                apply_pc_bitrate(&slot.pc, session.bitrate_kbps);
+            }
         }
 
         // Re-apply audio choice if provided or if currently in Auto mode (so switching from
@@ -1075,6 +1099,7 @@ impl NativeBroadcaster {
         let next_fps = opts.max_fps.unwrap_or(cur_fps).clamp(1, 120);
         session.limits.update(next_w, next_h, next_fps);
 
+        let prev_bitrate = session.bitrate_kbps;
         if let Some(hint) = opts.content_hint {
             session.content_hint = hint;
         }
@@ -1082,22 +1107,18 @@ impl NativeBroadcaster {
             session.bitrate_kbps = kbps.clamp(500, 25_000);
         }
 
-        let (cap_w, cap_h) = compute_scaled_dimensions(
-            session.source_width,
-            session.source_height,
-            next_w,
-            next_h,
-        );
+        let (cap_w, cap_h) = current_capture_output_dims(session);
+        let bitrate_changed = session.bitrate_kbps != prev_bitrate;
 
-        for slot in session.viewers.values() {
+        for slot in session.viewers.values_mut() {
             let scale = compute_viewer_scale_down(
                 cap_w,
                 cap_h,
                 slot.requested_max_width,
                 slot.requested_max_height,
             );
+            slot.applied_scale = scale;
             apply_video_sender_params(
-                &slot.pc,
                 &slot.video_sender,
                 session.bitrate_kbps,
                 next_fps,
@@ -1105,6 +1126,9 @@ impl NativeBroadcaster {
                 slot.visible,
                 scale,
             );
+            if bitrate_changed {
+                apply_pc_bitrate(&slot.pc, session.bitrate_kbps);
+            }
         }
         Ok(())
     }
@@ -1147,15 +1171,21 @@ impl NativeBroadcaster {
             slot.requested_max_width,
             slot.requested_max_height,
         );
-        apply_video_sender_params(
-            &slot.pc,
-            &slot.video_sender,
-            bitrate_kbps,
-            max_fps,
-            &content_hint,
-            slot.visible,
-            scale,
-        );
+        let params_changed =
+            was_visible != slot.visible || (scale - slot.applied_scale).abs() > f64::EPSILON;
+        if params_changed {
+            slot.applied_scale = scale;
+            // Intentionally do NOT call `apply_pc_bitrate` here: resetting `start_bitrate_bps`
+            // mid-call disrupts BWE probing on resize or tab hide/unhide.
+            apply_video_sender_params(
+                &slot.video_sender,
+                bitrate_kbps,
+                max_fps,
+                &content_hint,
+                slot.visible,
+                scale,
+            );
+        }
 
         sync_active_video_viewers(session);
 
@@ -1232,7 +1262,6 @@ impl NativeBroadcaster {
         let video_sender = video_transceiver.sender();
         video_sender.set_video_encoder_backend(VideoEncoderBackend::Auto);
         apply_video_sender_params(
-            &pc,
             &video_sender,
             session.bitrate_kbps,
             max_fps,
@@ -1240,6 +1269,7 @@ impl NativeBroadcaster {
             true,
             1.0,
         );
+        apply_pc_bitrate(&pc, session.bitrate_kbps);
 
         let audio_transceiver = pc
             .add_transceiver(
@@ -1317,6 +1347,7 @@ impl NativeBroadcaster {
                 visible: true,
                 requested_max_width: None,
                 requested_max_height: None,
+                applied_scale: 1.0,
                 last_bytes_sent: 0,
                 last_stats_at: Instant::now(),
             },
@@ -1543,6 +1574,7 @@ impl NativeBroadcaster {
             readback_ms: header.readback_ms,
             yuv_ms: header.yuv_ms,
             viewer_count: session.viewers.len(),
+            active_video_viewers: session.active_video_viewers_atomic.load(Ordering::Relaxed),
             encoder_implementation: primary_encoder,
             is_hardware_encoder: primary_hw,
             total_bitrate_kbps,
@@ -1802,6 +1834,33 @@ mod tests {
 
         // Never scale tiny windows below 320x180
         assert_eq!(compute_viewer_scale_down(640, 360, Some(100), Some(100)), 2.0);
+    }
+
+    #[test]
+    fn capture_output_dims_tracks_window_growth_and_quality_caps() {
+        // Before first WGC frame arrives (live raw = 0), fall back to initial source size.
+        assert_eq!(
+            resolve_capture_output_dims(800, 600, 0, 0, 1920, 1080),
+            (800, 600)
+        );
+
+        // Shared window started at 800x600 then maximized to 1920x1080 -> uses live size.
+        assert_eq!(
+            resolve_capture_output_dims(800, 600, 1920, 1080, 1920, 1080),
+            (1920, 1080)
+        );
+
+        // 1440p monitor upgraded from 1080p cap to native (0x0) -> immediately reflects 1440p.
+        assert_eq!(
+            resolve_capture_output_dims(2560, 1440, 2560, 1440, 0, 0),
+            (2560, 1440)
+        );
+
+        // 1440p monitor capped down to 1080p -> bounded by active quality limit.
+        assert_eq!(
+            resolve_capture_output_dims(2560, 1440, 2560, 1440, 1920, 1080),
+            (1920, 1080)
+        );
     }
 
     #[test]

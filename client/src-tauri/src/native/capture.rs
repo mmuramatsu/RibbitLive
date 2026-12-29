@@ -87,6 +87,8 @@ pub struct CaptureMetrics {
     pub yuv_total_us: Arc<AtomicU64>,
     pub last_width: Arc<AtomicU32>,
     pub last_height: Arc<AtomicU32>,
+    pub last_raw_width: Arc<AtomicU32>,
+    pub last_raw_height: Arc<AtomicU32>,
     pub last_frame_epoch_ms: Arc<AtomicU64>,
     pub epoch: Instant,
 }
@@ -99,6 +101,8 @@ impl CaptureMetrics {
             yuv_total_us: Arc::new(AtomicU64::new(0)),
             last_width: Arc::new(AtomicU32::new(0)),
             last_height: Arc::new(AtomicU32::new(0)),
+            last_raw_width: Arc::new(AtomicU32::new(0)),
+            last_raw_height: Arc::new(AtomicU32::new(0)),
             last_frame_epoch_ms: Arc::new(AtomicU64::new(0)),
             epoch: Instant::now(),
         }
@@ -473,6 +477,8 @@ impl SharedStagingPipeline {
                 }
                 metrics.last_width.store(dst_w, Ordering::Relaxed);
                 metrics.last_height.store(dst_h, Ordering::Relaxed);
+                metrics.last_raw_width.store(pending.width, Ordering::Relaxed);
+                metrics.last_raw_height.store(pending.height, Ordering::Relaxed);
                 metrics
                     .last_frame_epoch_ms
                     .store(metrics.elapsed_ms(), Ordering::Relaxed);
@@ -690,6 +696,8 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
 
         self.metrics.last_width.store(dst_w, Ordering::Relaxed);
         self.metrics.last_height.store(dst_h, Ordering::Relaxed);
+        self.metrics.last_raw_width.store(w, Ordering::Relaxed);
+        self.metrics.last_raw_height.store(h, Ordering::Relaxed);
         self.metrics
             .last_frame_epoch_ms
             .store(self.metrics.elapsed_ms(), Ordering::Relaxed);

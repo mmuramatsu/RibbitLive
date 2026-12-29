@@ -1377,6 +1377,13 @@ export class WebRTCManager {
     try {
       await slot.pc.setRemoteDescription(new RTCSessionDescription(sdp));
       await this.flushPendingIceCandidates(slot);
+      // Re-apply any viewer constraints that arrived while the answer was still in flight.
+      if (
+        slot.visible !== undefined ||
+        (slot.requestedMaxWidth !== undefined && slot.requestedMaxHeight !== undefined)
+      ) {
+        await this.applyBrowserViewerConstraints(slot);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to apply SDP answer.';
       this.callbacks.onError(message);

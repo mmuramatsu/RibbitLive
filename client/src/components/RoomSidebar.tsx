@@ -321,6 +321,8 @@ export function RoomSidebar({
     const fps = primaryViewer ? Math.round(primaryViewer.fps) : Math.round(broadcastStats.captureFps);
     const enc = broadcastStats.encoderImplementation;
     const isStandby = broadcastStats.viewerCount === 0;
+    const allViewersHidden =
+      broadcastStats.viewerCount > 0 && broadcastStats.activeVideoViewers === 0;
 
     const activeEncoders = broadcastStats.viewers.filter(
       (v) => v.state === 'connected' && v.encoderImplementation.length > 0,
@@ -344,7 +346,11 @@ export function RoomSidebar({
           )}
           <div className="native-stats-metrics">
             {width > 0 && height > 0 ? `${width}×${height}` : 'Capturing'}
-            {isStandby ? ' · Standby' : ` · ${fps} fps`}
+            {isStandby
+              ? ' · Standby'
+              : allViewersHidden
+                ? ' · Paused (hidden)'
+                : ` · ${fps} fps`}
             {broadcastStats.totalBitrateKbps > 0
               ? ` · ${formatBitrateKbps(broadcastStats.totalBitrateKbps)}`
               : ''}
