@@ -117,12 +117,18 @@ impl AudioPacerControl {
 
     fn set_active(&self, active: bool, flush_on_deactivate: bool) {
         if let Ok(mut guard) = self.state.lock() {
-            if guard.active && !active && flush_on_deactivate {
-                guard.flush_silence_frames = 2;
+            let next_flush = if guard.active && !active && flush_on_deactivate {
+                2
             } else if active {
-                guard.flush_silence_frames = 0;
+                0
+            } else {
+                guard.flush_silence_frames
+            };
+            if guard.active == active && guard.flush_silence_frames == next_flush {
+                return;
             }
             guard.active = active;
+            guard.flush_silence_frames = next_flush;
             self.cv.notify_all();
         }
     }
@@ -136,30 +142,26 @@ impl AudioPacerControl {
         }
     }
 
-    fn is_runnable(&self) -> bool {
-        let Ok(guard) = self.state.lock() else {
-            return false;
-        };
-        !guard.stopped && (guard.active || guard.flush_silence_frames > 0)
-    }
-
-    /// Blocks with zero wakeups while idle. Returns `None` on stop, `Some(true)` while active,
-    /// or `Some(false)` for a trailing silence flush frame.
-    fn wait_until_runnable(&self) -> Option<bool> {
+    /// Blocks with zero wakeups while idle. Returns `None` on stop, or `Some((is_active, did_sleep))`
+    /// where `is_active` is `true` while live audio is enabled (`false` for trailing silence flush
+    /// frames) and `did_sleep` is `true` whenever the thread actually parked on the idle `Condvar`.
+    fn wait_until_runnable(&self) -> Option<(bool, bool)> {
         let Ok(mut guard) = self.state.lock() else {
             return None;
         };
+        let mut did_sleep = false;
         loop {
             if guard.stopped {
                 return None;
             }
             if guard.active {
-                return Some(true);
+                return Some((true, did_sleep));
             }
             if guard.flush_silence_frames > 0 {
                 guard.flush_silence_frames -= 1;
-                return Some(false);
+                return Some((false, did_sleep));
             }
+            did_sleep = true;
             let Ok(next) = self.cv.wait(guard) else {
                 return None;
             };
@@ -167,21 +169,25 @@ impl AudioPacerControl {
         }
     }
 
-    /// Waits up to `duration`, returning `true` if stopped.
-    fn wait_interval(&self, duration: Duration) -> bool {
-        let Ok(guard) = self.state.lock() else {
+    /// Waits until `target_at`, returning `true` immediately if stopped.
+    /// Loops across spurious wakeups and unrelated state notifications so 10 ms pacing stays steady.
+    fn wait_until(&self, target_at: Instant) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
             return true;
         };
-        if guard.stopped {
-            return true;
+        loop {
+            if guard.stopped {
+                return true;
+            }
+            let remaining = target_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((next, _)) = self.cv.wait_timeout(guard, remaining) else {
+                return true;
+            };
+            guard = next;
         }
-        if duration.is_zero() {
-            return false;
-        }
-        let Ok((guard, _)) = self.cv.wait_timeout(guard, duration) else {
-            return true;
-        };
-        guard.stopped
     }
 }
 
@@ -694,21 +700,28 @@ impl NativeBroadcaster {
             .spawn(move || {
                 let mut frame_samples = vec![0i16; AUDIO_10MS_SAMPLES];
                 let silence = vec![0i16; AUDIO_10MS_SAMPLES];
-                let mut was_sleeping = true;
+                let mut initialized = false;
                 let mut start = Instant::now();
                 let mut tick: u64 = 0;
 
-                while let Some(is_active) = pacer_ctrl.wait_until_runnable() {
-                    if was_sleeping {
-                        was_sleeping = false;
+                while let Some((is_active, did_sleep)) = pacer_ctrl.wait_until_runnable() {
+                    if !initialized || did_sleep {
+                        initialized = true;
                         start = Instant::now();
                         tick = 0;
                     }
 
                     tick += 1;
-                    let target_at = start + Duration::from_millis(tick * 10);
-                    let wait = target_at.saturating_duration_since(Instant::now());
-                    if pacer_ctrl.wait_interval(wait) {
+                    let mut target_at = start + Duration::from_millis(tick * 10);
+                    let now = Instant::now();
+                    if now.saturating_duration_since(target_at) > Duration::from_millis(50) {
+                        // Guard against OS sleep/resume or long scheduler stalls triggering a
+                        // tight catch-up burst of stale audio frames.
+                        start = now;
+                        tick = 1;
+                        target_at = start + Duration::from_millis(10);
+                    }
+                    if pacer_ctrl.wait_until(target_at) {
                         break;
                     }
 
@@ -748,10 +761,6 @@ impl NativeBroadcaster {
                     };
                     // Fast path (queue_size_ms = 0) completes synchronously without blocking.
                     let _ = rt_handle.block_on(pacer_source.capture_frame(&frame));
-
-                    if !pacer_ctrl.is_runnable() {
-                        was_sleeping = true;
-                    }
                 }
             })
             .map_err(|e| format!("Failed to spawn audio pacer thread: {e}"))?;
@@ -1774,5 +1783,52 @@ mod tests {
         assert_eq!(resolve_preferred_video_mime(Some("vp9"), false), "video/vp9");
         assert_eq!(resolve_preferred_video_mime(Some("vp9"), true), "video/vp9");
         assert_eq!(resolve_preferred_video_mime(Some("h264"), false), "video/h264");
+    }
+
+    #[test]
+    fn audio_pacer_control_tracks_sleep_and_ignores_redundant_notifications() {
+        let ctrl = AudioPacerControl::new();
+
+        // While already active, wait_until_runnable reports did_sleep = false.
+        ctrl.set_active(true, false);
+        assert_eq!(ctrl.wait_until_runnable(), Some((true, false)));
+
+        // Deactivating with flush emits two trailing silence frames, then parks.
+        ctrl.set_active(false, true);
+        assert_eq!(ctrl.wait_until_runnable(), Some((false, false)));
+        assert_eq!(ctrl.wait_until_runnable(), Some((false, false)));
+
+        // Blocking on idle and waking reports did_sleep = true.
+        let ctrl_wake = Arc::clone(&ctrl);
+        let wake_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            ctrl_wake.set_active(true, false);
+        });
+        assert_eq!(ctrl.wait_until_runnable(), Some((true, true)));
+        wake_thread.join().unwrap();
+
+        // Redundant set_active(true) notifications must NOT wake wait_until early.
+        let ctrl_notify = Arc::clone(&ctrl);
+        let notify_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            ctrl_notify.set_active(true, true);
+            ctrl_notify.set_active(true, false);
+        });
+        let t0 = Instant::now();
+        let stopped = ctrl.wait_until(t0 + Duration::from_millis(45));
+        assert!(!stopped);
+        assert!(t0.elapsed() >= Duration::from_millis(35));
+        notify_thread.join().unwrap();
+
+        // stop() wakes wait_until immediately.
+        let ctrl_stop = Arc::clone(&ctrl);
+        let stop_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            ctrl_stop.stop();
+        });
+        let t1 = Instant::now();
+        assert!(ctrl.wait_until(t1 + Duration::from_secs(5)));
+        assert!(t1.elapsed() < Duration::from_secs(1));
+        stop_thread.join().unwrap();
     }
 }
