@@ -142,6 +142,7 @@ export interface NativeViewerStats {
   isHardwareEncoder: boolean;
   rttMs: number | null;
   qualityLimitation: string;
+  tier?: string;
 }
 
 export interface NativeBroadcastStats {
@@ -156,6 +157,8 @@ export interface NativeBroadcastStats {
   activeVideoViewers: number;
   encoderImplementation: string;
   isHardwareEncoder: boolean;
+  hwSingleEncode: boolean;
+  activeHwTiers: number;
   totalBitrateKbps: number;
   viewers: NativeViewerStats[];
 }

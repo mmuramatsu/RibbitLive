@@ -315,7 +315,11 @@ export function RoomSidebar({
 
   const renderNativeBroadcastStats = () => {
     if (!isNativeBroadcasting || !broadcastStats) return null;
-    const primaryViewer = broadcastStats.viewers[0] ?? null;
+    const primaryViewer =
+      broadcastStats.viewers.find((v) => v.state === 'connected' && v.tier === 'full') ??
+      broadcastStats.viewers.find((v) => v.state === 'connected') ??
+      broadcastStats.viewers[0] ??
+      null;
     const width = primaryViewer?.width || broadcastStats.captureWidth;
     const height = primaryViewer?.height || broadcastStats.captureHeight;
     const fps = primaryViewer ? Math.round(primaryViewer.fps) : Math.round(broadcastStats.captureFps);
@@ -329,11 +333,20 @@ export function RoomSidebar({
     );
     const hwViewers = activeEncoders.filter((v) => v.isHardwareEncoder);
     const swViewers = activeEncoders.filter((v) => !v.isHardwareEncoder);
-    const hasMixedHwSw = hwViewers.length > 0 && swViewers.length > 0;
-    const cpuLimitedSw = swViewers.filter((v) => v.qualityLimitation === 'cpu');
+    const hasMixedHwSw =
+      !broadcastStats.hwSingleEncode && hwViewers.length > 0 && swViewers.length > 0;
+    const cpuLimitedSw = broadcastStats.hwSingleEncode
+      ? []
+      : swViewers.filter((v) => v.qualityLimitation === 'cpu');
 
+    const hwTierSuffix =
+      broadcastStats.hwSingleEncode && broadcastStats.activeHwTiers > 1
+        ? ` (HW · ${broadcastStats.activeHwTiers} tiers)`
+        : broadcastStats.isHardwareEncoder
+          ? ' (HW)'
+          : '';
     const encoderBadge = enc
-      ? ` · ${enc}${hasMixedHwSw ? ' (HW+SW)' : broadcastStats.isHardwareEncoder ? ' (HW)' : ''}`
+      ? ` · ${enc}${hasMixedHwSw ? ' (HW+SW)' : hwTierSuffix}`
       : '';
 
     return (
