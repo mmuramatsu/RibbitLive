@@ -921,7 +921,7 @@ fn drain_capture_packets<F>(
     emit: &mut F,
 ) -> DrainStatus
 where
-    F: FnMut(Vec<u8>) -> bool,
+    F: FnMut(&[u8]) -> bool,
 {
     loop {
         let packet_frames = match unsafe { capture.GetNextPacketSize() } {
@@ -1034,7 +1034,7 @@ pub fn start_capture<F>(
     on_chunk: F,
 ) -> Result<(CaptureHandle, AudioFormat), String>
 where
-    F: FnMut(Vec<u8>) -> bool + Send + 'static,
+    F: FnMut(&[u8]) -> bool + Send + 'static,
 {
     start_capture_with_preference(target, true, on_chunk)
 }
@@ -1045,7 +1045,7 @@ fn start_capture_with_preference<F>(
     mut on_chunk: F,
 ) -> Result<(CaptureHandle, AudioFormat), String>
 where
-    F: FnMut(Vec<u8>) -> bool + Send + 'static,
+    F: FnMut(&[u8]) -> bool + Send + 'static,
 {
     let stop_event = OwnedEvent::new(true)?;
     let stop_event_raw = stop_event.raw();

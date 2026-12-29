@@ -86,6 +86,102 @@ impl StopSignal {
     }
 }
 
+/// Idle-aware control signal for the 10 ms audio pacer thread.
+/// Sleeps on a `Condvar` (0 Hz) whenever there are 0 viewers or audio is disabled,
+/// emitting a brief 20 ms silence flush when audio turns off mid-stream so Opus DTX settles cleanly.
+struct AudioPacerState {
+    stopped: bool,
+    active: bool,
+    flush_silence_frames: u8,
+}
+
+struct AudioPacerControl {
+    state: StdMutex<AudioPacerState>,
+    cv: Condvar,
+}
+
+impl AudioPacerControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: StdMutex::new(AudioPacerState {
+                stopped: false,
+                active: false,
+                flush_silence_frames: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn set_active(&self, active: bool, flush_on_deactivate: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.active && !active && flush_on_deactivate {
+                guard.flush_silence_frames = 2;
+            } else if active {
+                guard.flush_silence_frames = 0;
+            }
+            guard.active = active;
+            self.cv.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.stopped = true;
+            guard.active = false;
+            guard.flush_silence_frames = 0;
+            self.cv.notify_all();
+        }
+    }
+
+    fn is_runnable(&self) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        !guard.stopped && (guard.active || guard.flush_silence_frames > 0)
+    }
+
+    /// Blocks with zero wakeups while idle. Returns `None` on stop, `Some(true)` while active,
+    /// or `Some(false)` for a trailing silence flush frame.
+    fn wait_until_runnable(&self) -> Option<bool> {
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        loop {
+            if guard.stopped {
+                return None;
+            }
+            if guard.active {
+                return Some(true);
+            }
+            if guard.flush_silence_frames > 0 {
+                guard.flush_silence_frames -= 1;
+                return Some(false);
+            }
+            let Ok(next) = self.cv.wait(guard) else {
+                return None;
+            };
+            guard = next;
+        }
+    }
+
+    /// Waits up to `duration`, returning `true` if stopped.
+    fn wait_interval(&self, duration: Duration) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return true;
+        };
+        if guard.stopped {
+            return true;
+        }
+        if duration.is_zero() {
+            return false;
+        }
+        let Ok((guard, _)) = self.cv.wait_timeout(guard, duration) else {
+            return true;
+        };
+        guard.stopped
+    }
+}
+
 struct ViewerSlot {
     pc: PeerConnection,
     video_sender: RtpSender,
@@ -105,7 +201,7 @@ struct BroadcastSession {
     video_track: RtcVideoTrack,
     audio_track: RtcAudioTrack,
     audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>>,
-    audio_pacer_stop: Arc<StopSignal>,
+    audio_pacer_ctrl: Arc<AudioPacerControl>,
     audio_pacer_thread: Option<StdJoinHandle<()>>,
     audio_capture: Option<AudioCaptureHandle>,
     audio_choice: NativeAudioChoice,
@@ -143,7 +239,7 @@ impl BroadcastSession {
         if let Some(audio_cap) = self.audio_capture.take() {
             audio_cap.stop();
         }
-        self.audio_pacer_stop.trigger();
+        self.audio_pacer_ctrl.stop();
         if let Some(handle) = self.audio_pacer_thread.take() {
             let _ = handle.join();
         }
@@ -399,9 +495,9 @@ impl NativeBroadcaster {
 
         let audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>> =
             Arc::new(StdMutex::new(VecDeque::with_capacity(AUDIO_MAX_QUEUED_SAMPLES)));
-        let audio_pacer_stop = StopSignal::new();
+        let audio_pacer_ctrl = AudioPacerControl::new();
         let pacer_queue = Arc::clone(&audio_pcm_queue);
-        let pacer_stop = Arc::clone(&audio_pacer_stop);
+        let pacer_ctrl = Arc::clone(&audio_pacer_ctrl);
         let pacer_source = audio_source.clone();
         let rt_handle = tokio::runtime::Handle::current();
 
@@ -410,34 +506,47 @@ impl NativeBroadcaster {
             .spawn(move || {
                 let mut frame_samples = vec![0i16; AUDIO_10MS_SAMPLES];
                 let silence = vec![0i16; AUDIO_10MS_SAMPLES];
-                let start = Instant::now();
+                let mut was_sleeping = true;
+                let mut start = Instant::now();
                 let mut tick: u64 = 0;
 
-                loop {
+                while let Some(is_active) = pacer_ctrl.wait_until_runnable() {
+                    if was_sleeping {
+                        was_sleeping = false;
+                        start = Instant::now();
+                        tick = 0;
+                    }
+
                     tick += 1;
                     let target_at = start + Duration::from_millis(tick * 10);
                     let wait = target_at.saturating_duration_since(Instant::now());
-                    if wait > Duration::ZERO && pacer_stop.wait_timeout(wait) {
-                        break;
-                    } else if pacer_stop.wait_timeout(Duration::ZERO) {
+                    if pacer_ctrl.wait_interval(wait) {
                         break;
                     }
 
-                    let has_samples = if let Ok(mut q) = pacer_queue.lock() {
-                        if q.len() >= AUDIO_10MS_SAMPLES {
-                            for sample in frame_samples.iter_mut() {
-                                *sample = q.pop_front().unwrap_or(0);
+                    let slice = if is_active {
+                        let has_samples = if let Ok(mut q) = pacer_queue.lock() {
+                            if q.len() >= AUDIO_10MS_SAMPLES {
+                                let (s1, s2) = q.as_slices();
+                                let first = s1.len().min(AUDIO_10MS_SAMPLES);
+                                frame_samples[..first].copy_from_slice(&s1[..first]);
+                                if first < AUDIO_10MS_SAMPLES {
+                                    let rem = AUDIO_10MS_SAMPLES - first;
+                                    frame_samples[first..].copy_from_slice(&s2[..rem]);
+                                }
+                                q.drain(..AUDIO_10MS_SAMPLES);
+                                true
+                            } else {
+                                false
                             }
-                            true
                         } else {
                             false
+                        };
+                        if has_samples {
+                            &frame_samples[..]
+                        } else {
+                            &silence[..]
                         }
-                    } else {
-                        false
-                    };
-
-                    let slice = if has_samples {
-                        &frame_samples[..]
                     } else {
                         &silence[..]
                     };
@@ -446,10 +555,15 @@ impl NativeBroadcaster {
                         data: Cow::Borrowed(slice),
                         sample_rate: audio::SAMPLE_RATE,
                         num_channels: u32::from(audio::CHANNELS),
-                        samples_per_channel: (AUDIO_10MS_SAMPLES / (audio::CHANNELS as usize)) as u32,
+                        samples_per_channel: (AUDIO_10MS_SAMPLES / (audio::CHANNELS as usize))
+                            as u32,
                     };
                     // Fast path (queue_size_ms = 0) completes synchronously without blocking.
                     let _ = rt_handle.block_on(pacer_source.capture_frame(&frame));
+
+                    if !pacer_ctrl.is_runnable() {
+                        was_sleeping = true;
+                    }
                 }
             })
             .map_err(|e| format!("Failed to spawn audio pacer thread: {e}"))?;
@@ -477,7 +591,7 @@ impl NativeBroadcaster {
         ) {
             Ok(cap) => cap,
             Err(err) => {
-                audio_pacer_stop.trigger();
+                audio_pacer_ctrl.stop();
                 let _ = audio_pacer_thread.join();
                 return Err(err);
             }
@@ -522,7 +636,7 @@ impl NativeBroadcaster {
             video_track,
             audio_track,
             audio_pcm_queue,
-            audio_pacer_stop,
+            audio_pacer_ctrl,
             audio_pacer_thread: Some(audio_pacer_thread),
             audio_capture: None,
             audio_choice: opts.audio_choice.clone(),
@@ -859,6 +973,7 @@ impl NativeBroadcaster {
         );
         let count = session.viewers.len();
         session.viewer_count_atomic.store(count, Ordering::SeqCst);
+        sync_audio_pacer_state(session);
 
         (event_sink)(NativeSignalEvent::Offer {
             viewer_id,
@@ -941,6 +1056,12 @@ impl NativeBroadcaster {
         }
         let count = session.viewers.len();
         session.viewer_count_atomic.store(count, Ordering::SeqCst);
+        if count == 0 {
+            if let Ok(mut q) = session.audio_pcm_queue.lock() {
+                q.clear();
+            }
+        }
+        sync_audio_pacer_state(session);
         count
     }
 
@@ -1086,6 +1207,14 @@ impl NativeBroadcaster {
     }
 }
 
+fn sync_audio_pacer_state(session: &BroadcastSession) {
+    let viewer_count = session.viewers.len();
+    let should_run = viewer_count > 0 && session.has_audio;
+    session
+        .audio_pacer_ctrl
+        .set_active(should_run, viewer_count > 0);
+}
+
 fn apply_audio_choice(
     session: &mut BroadcastSession,
     choice: NativeAudioChoice,
@@ -1103,6 +1232,7 @@ fn apply_audio_choice(
         session.audio_track.set_enabled(false);
         session.has_audio = false;
         session.audio_label = None;
+        sync_audio_pacer_state(session);
         return NativeAudioStatus {
             has_audio: false,
             audio_label: None,
@@ -1134,10 +1264,18 @@ fn apply_audio_choice(
     };
 
     let queue_ref = Arc::clone(&session.audio_pcm_queue);
+    let viewers_ref = Arc::clone(&session.viewer_count_atomic);
+    let mut scratch_i16 =
+        Vec::<i16>::with_capacity(audio::FRAMES_PER_CHUNK * usize::from(audio::CHANNELS));
     match audio::start_capture(target, move |raw_f32_bytes| {
-        let samples = audio::f32_bytes_to_i16(&raw_f32_bytes);
+        // Skip float->i16 conversion and queue locking when nobody is watching;
+        // returning true keeps WASAPI open for instant audio when the first viewer connects.
+        if viewers_ref.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        audio::f32_bytes_to_i16_into(raw_f32_bytes, &mut scratch_i16);
         if let Ok(mut q) = queue_ref.lock() {
-            q.extend(samples);
+            q.extend(scratch_i16.iter().copied());
             if q.len() > AUDIO_MAX_QUEUED_SAMPLES {
                 let excess = q.len() - AUDIO_MAX_QUEUED_SAMPLES;
                 q.drain(..excess);
@@ -1153,6 +1291,7 @@ fn apply_audio_choice(
             session.audio_track.set_enabled(true);
             session.has_audio = true;
             session.audio_label = Some(label.clone());
+            sync_audio_pacer_state(session);
             NativeAudioStatus {
                 has_audio: true,
                 audio_label: Some(label),
@@ -1163,6 +1302,7 @@ fn apply_audio_choice(
             session.audio_track.set_enabled(false);
             session.has_audio = false;
             session.audio_label = None;
+            sync_audio_pacer_state(session);
             NativeAudioStatus {
                 has_audio: false,
                 audio_label: None,

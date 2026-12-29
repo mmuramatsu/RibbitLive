@@ -74,7 +74,7 @@ impl PcmChunker {
 
     pub fn push_bytes<F>(&mut self, data: &[u8], emit: &mut F) -> bool
     where
-        F: FnMut(Vec<u8>) -> bool,
+        F: FnMut(&[u8]) -> bool,
     {
         self.buf.extend_from_slice(data);
         self.drain_chunks(emit)
@@ -82,7 +82,7 @@ impl PcmChunker {
 
     pub fn push_silence<F>(&mut self, byte_len: usize, emit: &mut F) -> bool
     where
-        F: FnMut(Vec<u8>) -> bool,
+        F: FnMut(&[u8]) -> bool,
     {
         self.buf.resize(self.buf.len() + byte_len, 0);
         self.drain_chunks(emit)
@@ -90,15 +90,27 @@ impl PcmChunker {
 
     fn drain_chunks<F>(&mut self, emit: &mut F) -> bool
     where
-        F: FnMut(Vec<u8>) -> bool,
+        F: FnMut(&[u8]) -> bool,
     {
-        while self.buf.len() >= self.chunk_bytes {
-            let chunk: Vec<u8> = self.buf.drain(..self.chunk_bytes).collect();
-            if !emit(chunk) {
-                return false;
+        let mut consumed = 0usize;
+        let mut keep_going = true;
+        while self.buf.len() - consumed >= self.chunk_bytes {
+            let end = consumed + self.chunk_bytes;
+            let ok = emit(&self.buf[consumed..end]);
+            consumed = end;
+            if !ok {
+                keep_going = false;
+                break;
             }
         }
-        true
+        if consumed > 0 {
+            let remaining = self.buf.len() - consumed;
+            if remaining > 0 {
+                self.buf.copy_within(consumed.., 0);
+            }
+            self.buf.truncate(remaining);
+        }
+        keep_going
     }
 }
 
@@ -108,9 +120,13 @@ pub(crate) use windows::{start_capture, CaptureHandle};
 use windows::{list_audio_apps_impl, resolve_capture_target_impl};
 
 /// Converts interleaved little-endian 32-bit float PCM (`-1.0..=1.0`) into
-/// clamped 16-bit signed PCM suitable for `libwebrtc::audio_frame::AudioFrame`.
-pub(crate) fn f32_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
-    let mut samples = Vec::with_capacity(bytes.len() / 4);
+/// clamped 16-bit signed PCM inside a caller-owned scratch buffer (zero per-call allocation).
+pub(crate) fn f32_bytes_to_i16_into(bytes: &[u8], out: &mut Vec<i16>) {
+    out.clear();
+    let sample_count = bytes.len() / 4;
+    if out.capacity() < sample_count {
+        out.reserve(sample_count);
+    }
     for chunk in bytes.chunks_exact(4) {
         let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let clamped = if sample.is_finite() {
@@ -118,8 +134,16 @@ pub(crate) fn f32_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
         } else {
             0.0
         };
-        samples.push((clamped * 32767.0).round() as i16);
+        out.push((clamped * 32767.0).round() as i16);
     }
+}
+
+/// Converts interleaved little-endian 32-bit float PCM (`-1.0..=1.0`) into
+/// clamped 16-bit signed PCM suitable for `libwebrtc::audio_frame::AudioFrame`.
+#[cfg(test)]
+pub(crate) fn f32_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
+    let mut samples = Vec::with_capacity(bytes.len() / 4);
+    f32_bytes_to_i16_into(bytes, &mut samples);
     samples
 }
 
@@ -137,7 +161,7 @@ pub(crate) fn start_capture<F>(
     _on_chunk: F,
 ) -> Result<(CaptureHandle, AudioFormat), String>
 where
-    F: FnMut(Vec<u8>) -> bool + Send + 'static,
+    F: FnMut(&[u8]) -> bool + Send + 'static,
 {
     Err("Native system audio capture is currently implemented for Windows only.".to_string())
 }
@@ -193,7 +217,7 @@ pub fn start_system_audio(
     };
 
     let (handle, format) = start_capture(target, move |chunk| {
-        on_chunk.send(InvokeResponseBody::Raw(chunk)).is_ok()
+        on_chunk.send(InvokeResponseBody::Raw(chunk.to_vec())).is_ok()
     })?;
 
     *slot = Some(handle);
@@ -234,13 +258,13 @@ mod tests {
         let mut emitted = Vec::new();
 
         assert!(chunker.push_bytes(&[1u8; 10], &mut |c| {
-            emitted.push(c);
+            emitted.push(c.to_vec());
             true
         }));
         assert_eq!(emitted.len(), 0);
 
         assert!(chunker.push_bytes(&[2u8; 22], &mut |c| {
-            emitted.push(c);
+            emitted.push(c.to_vec());
             true
         }));
         assert_eq!(emitted.len(), 2);
@@ -248,7 +272,7 @@ mod tests {
         assert_eq!(emitted[1], vec![2u8; 16]);
 
         assert!(chunker.push_silence(16, &mut |c| {
-            emitted.push(c);
+            emitted.push(c.to_vec());
             true
         }));
         assert_eq!(emitted.len(), 3);
@@ -276,5 +300,14 @@ mod tests {
         }
         let converted = f32_bytes_to_i16(&bytes);
         assert_eq!(converted, vec![0, 32767, -32767, 32767, -32767, 0]);
+
+        // Verify reusable buffer clears previous contents without reallocating.
+        let mut scratch = Vec::with_capacity(16);
+        f32_bytes_to_i16_into(&bytes, &mut scratch);
+        assert_eq!(scratch, vec![0, 32767, -32767, 32767, -32767, 0]);
+        let cap_before = scratch.capacity();
+        f32_bytes_to_i16_into(&bytes[..8], &mut scratch);
+        assert_eq!(scratch, vec![0, 32767]);
+        assert_eq!(scratch.capacity(), cap_before);
     }
 }
