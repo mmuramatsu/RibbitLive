@@ -32,7 +32,10 @@ use libwebrtc::MediaType;
 
 use crate::audio::{self, CaptureHandle as AudioCaptureHandle, LoopbackTarget};
 
-use super::capture::{compute_scaled_dimensions, CaptureLimits, CaptureMetrics, CaptureSession};
+use super::capture::{
+    compute_scaled_dimensions, CaptureLimits, CaptureMetrics, CaptureSession,
+    SharedStagingPipeline, PENDING_FLUSH_DELAY,
+};
 use super::signaling::{
     enhance_opus_sdp, CaptureSourceKind, NativeAudioChoice, NativeAudioStatus,
     NativeBroadcastStats, NativeChangeSourceOptions, NativeIceCandidateDto, NativeIceServer,
@@ -213,6 +216,7 @@ struct BroadcastSession {
     has_audio: bool,
     audio_label: Option<String>,
     video_capture: Option<CaptureSession>,
+    staging_pipeline: SharedStagingPipeline,
     limits: CaptureLimits,
     metrics: CaptureMetrics,
     last_frame: Arc<StdMutex<Option<VideoFrame<I420Buffer>>>>,
@@ -758,6 +762,7 @@ impl NativeBroadcaster {
             Arc::new(StdMutex::new(None));
         let viewer_count_atomic = Arc::new(AtomicUsize::new(0));
         let active_video_viewers_atomic = Arc::new(AtomicUsize::new(0));
+        let staging_pipeline = SharedStagingPipeline::new();
 
         let on_closed_sink = Arc::clone(&event_sink);
         let on_closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -773,6 +778,7 @@ impl NativeBroadcaster {
             metrics.clone(),
             Arc::clone(&last_frame),
             Arc::clone(&active_video_viewers_atomic),
+            staging_pipeline.clone(),
             on_closed,
         ) {
             Ok(cap) => cap,
@@ -783,19 +789,43 @@ impl NativeBroadcaster {
             }
         };
 
-        // Static-screen keepalive: if WGC has no pixel changes for >= 500 ms while visible viewers
-        // are connected, re-push the latest I420 frame (zero-copy) so late-joining viewers render fast.
+        // Static-screen keepalive & staging-ring tail flush:
+        // - If WGC goes quiet for >= 40 ms while a frame is pending in the 2-slot D3D11 staging
+        //   ring, flush that final frame immediately so clicks/scrolls never leave a stale image.
+        // - If WGC has no pixel changes for >= 500 ms while visible viewers are connected,
+        //   re-push the latest I420 frame (zero-copy) so late-joining viewers render fast.
         let keepalive_stop = StopSignal::new();
         let ka_stop = Arc::clone(&keepalive_stop);
         let ka_viewers = Arc::clone(&active_video_viewers_atomic);
+        let ka_limits = limits.clone();
         let ka_metrics = metrics.clone();
         let ka_last_frame = Arc::clone(&last_frame);
         let ka_source = video_source.clone();
+        let ka_staging = staging_pipeline.clone();
         let keepalive_thread = thread::Builder::new()
             .name("ribbit-live-video-keepalive".to_string())
             .spawn(move || {
-                while !ka_stop.wait_timeout(Duration::from_millis(500)) {
+                loop {
+                    let wait_ms = if ka_viewers.load(Ordering::Relaxed) > 0
+                        && ka_staging.has_pending()
+                    {
+                        40
+                    } else {
+                        500
+                    };
+                    if ka_stop.wait_timeout(Duration::from_millis(wait_ms)) {
+                        break;
+                    }
                     if ka_viewers.load(Ordering::Relaxed) == 0 {
+                        continue;
+                    }
+                    if ka_staging.flush_if_stale(
+                        PENDING_FLUSH_DELAY,
+                        &ka_source,
+                        &ka_limits,
+                        &ka_metrics,
+                        &ka_last_frame,
+                    ) {
                         continue;
                     }
                     let now_ms = ka_metrics.elapsed_ms();
@@ -831,6 +861,7 @@ impl NativeBroadcaster {
             has_audio: false,
             audio_label: None,
             video_capture: Some(video_capture),
+            staging_pipeline,
             limits,
             metrics,
             last_frame,
@@ -921,6 +952,7 @@ impl NativeBroadcaster {
             session.metrics.clone(),
             Arc::clone(&session.last_frame),
             Arc::clone(&session.active_video_viewers_atomic),
+            session.staging_pipeline.clone(),
             on_closed,
         )?;
 
