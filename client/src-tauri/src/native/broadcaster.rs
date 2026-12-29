@@ -261,7 +261,9 @@ fn select_preferred_video_codecs(
 
 fn build_rtc_config(ice_servers: &[NativeIceServer]) -> RtcConfiguration {
     let mut cfg = RtcConfiguration::default();
-    cfg.continual_gathering_policy = ContinualGatheringPolicy::GatherContinually;
+    // Gather once per viewer PC instead of keeping continual ICE re-gathering timers
+    // alive on every outbound connection; on failure, viewers tear down cleanly and can re-watch.
+    cfg.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
     cfg.ice_transport_type = IceTransportsType::All;
 
     if ice_servers.is_empty() {

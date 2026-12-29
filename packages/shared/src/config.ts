@@ -10,7 +10,6 @@ export interface IceServerConfig {
  */
 export const DEFAULT_ICE_SERVERS: readonly IceServerConfig[] = [
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
 export interface CapturePreset {
