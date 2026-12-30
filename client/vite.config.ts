@@ -8,9 +8,16 @@ const signalingTarget = process.env.SIGNALING_URL ?? 'http://localhost:3001';
 
 export default defineConfig({
   plugins: [react()],
+  clearScreen: false,
   server: {
     host: true,
     port: 5173,
+    strictPort: true,
+    watch: {
+      // Never watch Rust/Cargo build artifacts in src-tauri/ (prevents Windows EBUSY lock crashes
+      // during `tauri dev` and avoids unnecessary chokidar overhead across target/).
+      ignored: ['**/src-tauri/**'],
+    },
     https:
       tlsKeyPath && tlsCertPath
         ? {
