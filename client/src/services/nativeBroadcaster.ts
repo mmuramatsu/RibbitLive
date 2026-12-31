@@ -153,6 +153,7 @@ export interface NativeBroadcastStats {
   captureFps: number;
   readbackMs: number;
   yuvMs: number;
+  gpuEncodeMs: number;
   viewerCount: number;
   activeVideoViewers: number;
   encoderImplementation: string;

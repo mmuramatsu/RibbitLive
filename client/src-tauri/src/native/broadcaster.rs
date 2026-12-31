@@ -261,6 +261,7 @@ struct BroadcastSession {
     last_cap_frames: u64,
     last_buf_us: u64,
     last_yuv_us: u64,
+    last_gpu_encode_us: u64,
     last_stats_sample_at: Instant,
 }
 
@@ -746,6 +747,7 @@ pub(crate) struct StatsHeader {
     capture_fps: f64,
     readback_ms: f64,
     yuv_ms: f64,
+    gpu_encode_ms: f64,
 }
 
 pub(crate) struct RawViewerStats {
@@ -1239,6 +1241,7 @@ impl NativeBroadcaster {
             last_cap_frames: 0,
             last_buf_us: 0,
             last_yuv_us: 0,
+            last_gpu_encode_us: 0,
             last_stats_sample_at: Instant::now(),
         };
 
@@ -1913,6 +1916,7 @@ impl NativeBroadcaster {
         let cur_frames = session.metrics.frames_captured.load(Ordering::Relaxed);
         let cur_buf_us = session.metrics.buf_total_us.load(Ordering::Relaxed);
         let cur_yuv_us = session.metrics.yuv_total_us.load(Ordering::Relaxed);
+        let cur_gpu_encode_us = session.metrics.gpu_encode_total_us.load(Ordering::Relaxed);
 
         let df = cur_frames.saturating_sub(session.last_cap_frames);
         let capture_fps = df as f64 / dt_cap;
@@ -1926,10 +1930,16 @@ impl NativeBroadcaster {
         } else {
             0.0
         };
+        let gpu_encode_ms = if df > 0 {
+            cur_gpu_encode_us.saturating_sub(session.last_gpu_encode_us) as f64 / df as f64 / 1000.0
+        } else {
+            0.0
+        };
 
         session.last_cap_frames = cur_frames;
         session.last_buf_us = cur_buf_us;
         session.last_yuv_us = cur_yuv_us;
+        session.last_gpu_encode_us = cur_gpu_encode_us;
         session.last_stats_sample_at = now;
 
         let header = StatsHeader {
@@ -1940,6 +1950,7 @@ impl NativeBroadcaster {
             capture_fps,
             readback_ms,
             yuv_ms,
+            gpu_encode_ms,
         };
 
         let targets = session
@@ -2195,6 +2206,7 @@ impl NativeBroadcaster {
             capture_fps: header.capture_fps,
             readback_ms: header.readback_ms,
             yuv_ms: header.yuv_ms,
+            gpu_encode_ms: header.gpu_encode_ms,
             viewer_count: session.viewers.len(),
             active_video_viewers: session.active_video_viewers_atomic.load(Ordering::Relaxed),
             encoder_implementation: primary_encoder,

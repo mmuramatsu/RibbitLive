@@ -107,6 +107,7 @@ pub struct CaptureMetrics {
     pub frames_captured: Arc<AtomicU64>,
     pub buf_total_us: Arc<AtomicU64>,
     pub yuv_total_us: Arc<AtomicU64>,
+    pub gpu_encode_total_us: Arc<AtomicU64>,
     pub last_width: Arc<AtomicU32>,
     pub last_height: Arc<AtomicU32>,
     pub last_raw_width: Arc<AtomicU32>,
@@ -121,6 +122,7 @@ impl CaptureMetrics {
             frames_captured: Arc::new(AtomicU64::new(0)),
             buf_total_us: Arc::new(AtomicU64::new(0)),
             yuv_total_us: Arc::new(AtomicU64::new(0)),
+            gpu_encode_total_us: Arc::new(AtomicU64::new(0)),
             last_width: Arc::new(AtomicU32::new(0)),
             last_height: Arc::new(AtomicU32::new(0)),
             last_raw_width: Arc::new(AtomicU32::new(0)),
@@ -1470,7 +1472,7 @@ impl RibbitFrameHandler {
                 .store(now_ms, Ordering::Relaxed);
             self.metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
             self.metrics
-                .yuv_total_us
+                .gpu_encode_total_us
                 .fetch_add(t_enc.as_micros() as u64, Ordering::Relaxed);
         }
 
