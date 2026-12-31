@@ -46,10 +46,9 @@ use super::sources::resolve_source_target;
 use super::staging_pipeline::{
     FlushOutcome, KeepaliveSignal, LastFrameCache, SharedStagingPipeline, PENDING_FLUSH_DELAY,
 };
-use super::stats::{
-    collect_viewer_stats_parallel, compute_viewer_bitrate_delta, format_pc_state, RawViewerStats,
-    StatsHeader,
-};
+#[cfg(test)]
+use super::stats::collect_viewer_stats_parallel;
+use super::stats::{compute_viewer_bitrate_delta, format_pc_state, RawViewerStats, StatsHeader};
 
 const STREAM_ID: &str = "ribbit-live-native-stream";
 
