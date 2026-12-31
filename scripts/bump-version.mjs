@@ -33,4 +33,12 @@ const cargoUpdated = cargoRaw.replace(
 );
 writeFileSync(cargoPath, cargoUpdated, 'utf8');
 
+const cargoLockPath = resolve(root, 'client/src-tauri/Cargo.lock');
+const cargoLockRaw = readFileSync(cargoLockPath, 'utf8');
+const cargoLockUpdated = cargoLockRaw.replace(
+  /(\[\[package\]\]\r?\nname = "ribbit-live"\r?\nversion = ")[^"]+(")/,
+  `$1${rawVersion}$2`,
+);
+writeFileSync(cargoLockPath, cargoLockUpdated, 'utf8');
+
 console.log(`Updated workspace and Tauri version to ${rawVersion}`);
