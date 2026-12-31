@@ -7,7 +7,9 @@ import {
   saveSignalingUrl,
 } from '../services/signalingClient';
 import { checkForAppUpdate, getDesktopAppVersion } from '../services/updater';
+import { useI18n } from '../i18n/LanguageContext';
 import { DesktopDownloadButton } from './DesktopDownloadButton';
+import { LanguageToggle } from './LanguageToggle';
 import { UpdatePrompt } from './UpdatePrompt';
 
 interface LobbyProps {
@@ -30,6 +32,7 @@ export function Lobby({
   isJoining = false,
   onJoin,
 }: LobbyProps) {
+  const { t } = useI18n();
   const isPackagedDesktop = isPackagedDesktopApp();
   const [roomId, setRoomId] = useState(initialRoomId);
   const [userName, setUserName] = useState('');
@@ -68,17 +71,17 @@ export function Lobby({
     const cleanName = sanitizeUserName(userName);
 
     if (!cleanRoom) {
-      setValidationError('Please enter a Room ID (letters, numbers, hyphens, or underscores).');
+      setValidationError(t.lobby.errorRoomId);
       return;
     }
     if (!cleanName) {
-      setValidationError('Please enter a display name.');
+      setValidationError(t.lobby.errorDisplayName);
       return;
     }
     if (isPackagedDesktop) {
       const cleanUrl = serverUrl.trim();
       if (!/^wss?:\/\/.+/i.test(cleanUrl)) {
-        setValidationError('Signaling server URL must start with ws:// or wss://');
+        setValidationError(t.lobby.errorSignalingUrl);
         return;
       }
       saveSignalingUrl(cleanUrl);
@@ -93,6 +96,7 @@ export function Lobby({
   return (
     <main className="lobby-shell">
       <DesktopDownloadButton variant="lobby" />
+      <LanguageToggle />
       <section className="lobby-card">
         <div className="lobby-brand">
           <img
@@ -104,13 +108,11 @@ export function Lobby({
             height={34}
           />
           <h1>Ribbit Live</h1>
-          <span className="badge-subtle">P2P Screen Share</span>
+          <span className="badge-subtle">{t.lobby.badge}</span>
           {appVersion && <span className="badge-subtle">v{appVersion}</span>}
         </div>
 
-        <p className="lobby-subtitle">
-          Direct screen sharing app. No servers, no bloat, just Ribbit.
-        </p>
+        <p className="lobby-subtitle">{t.lobby.subtitle}</p>
 
         {availableUpdate && (
           <UpdatePrompt
@@ -128,13 +130,13 @@ export function Lobby({
 
         <form className="lobby-form" onSubmit={handleSubmit}>
           <div className="field">
-            <label htmlFor="display-name">Display Name</label>
+            <label htmlFor="display-name">{t.lobby.displayNameLabel}</label>
             <input
               id="display-name"
               type="text"
               value={userName}
               onChange={(e) => setUserName(e.target.value)}
-              placeholder="e.g. Alex"
+              placeholder={t.lobby.displayNamePlaceholder}
               maxLength={40}
               disabled={formDisabled}
               autoFocus
@@ -143,14 +145,14 @@ export function Lobby({
           </div>
 
           <div className="field">
-            <label htmlFor="room-id">Room ID</label>
+            <label htmlFor="room-id">{t.lobby.roomIdLabel}</label>
             <div className="room-input-row">
               <input
                 id="room-id"
                 type="text"
                 value={roomId}
                 onChange={(e) => setRoomId(e.target.value)}
-                placeholder="e.g. design-review"
+                placeholder={t.lobby.roomIdPlaceholder}
                 maxLength={64}
                 disabled={formDisabled}
                 required
@@ -161,14 +163,14 @@ export function Lobby({
                 disabled={formDisabled}
                 onClick={() => setRoomId(generateRoomId())}
               >
-                Generate
+                {t.lobby.generate}
               </button>
             </div>
           </div>
 
           {isPackagedDesktop && (
             <div className="field">
-              <label htmlFor="signaling-url">Signaling Server</label>
+              <label htmlFor="signaling-url">{t.lobby.signalingServerLabel}</label>
               <input
                 id="signaling-url"
                 type="text"
@@ -189,17 +191,14 @@ export function Lobby({
 
           <button type="submit" className="btn btn-primary btn-full" disabled={formDisabled}>
             {isJoining
-              ? 'Joining Room...'
+              ? t.lobby.joining
               : initialRoomId
-                ? `Join Room "${initialRoomId}"`
-                : 'Join or Create Room'}
+                ? t.lobby.joinNamedRoom(initialRoomId)
+                : t.lobby.joinOrCreate}
           </button>
         </form>
 
-        <footer className="lobby-footnote">
-          No accounts, no recordings, zero idle media bandwidth. Optimal for 1 broadcaster and up to
-          3–4 concurrent viewers.
-        </footer>
+        <footer className="lobby-footnote">{t.lobby.footnote}</footer>
       </section>
     </main>
   );

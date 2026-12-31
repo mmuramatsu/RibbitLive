@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useI18n } from '../i18n/LanguageContext';
 
 interface ParticipantModerationMenuProps {
   participantName: string;
@@ -27,6 +28,7 @@ export function ParticipantModerationMenu({
   onKick,
   onBan,
 }: ParticipantModerationMenuProps) {
+  const { t } = useI18n();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [position, setPosition] = useState<MenuPosition | null>(null);
@@ -114,8 +116,8 @@ export function ParticipantModerationMenu({
         onClick={onToggle}
         aria-haspopup="menu"
         aria-expanded={isOpen}
-        aria-label={`Moderation actions for ${participantName}`}
-        title={`Manage ${participantName}`}
+        aria-label={t.moderation.menuLabel(participantName)}
+        title={t.moderation.manageTooltip(participantName)}
       >
         <svg
           width="16"
@@ -136,7 +138,7 @@ export function ParticipantModerationMenu({
           <div
             ref={menuRef}
             role="menu"
-            aria-label={`Moderation actions for ${participantName}`}
+            aria-label={t.moderation.menuLabel(participantName)}
             className="kebab-menu"
             style={{
               position: 'fixed',
@@ -154,7 +156,7 @@ export function ParticipantModerationMenu({
                 onClose();
                 onKick();
               }}
-              title={`Kick ${participantName} from the room`}
+              title={t.moderation.kickTooltip(participantName)}
             >
               <svg
                 width="14"
@@ -171,7 +173,7 @@ export function ParticipantModerationMenu({
                 <polyline points="16 17 21 12 16 7" />
                 <line x1="21" y1="12" x2="9" y2="12" />
               </svg>
-              <span>Kick</span>
+              <span>{t.moderation.kick}</span>
             </button>
 
             <button
@@ -182,7 +184,7 @@ export function ParticipantModerationMenu({
                 onClose();
                 onBan();
               }}
-              title={`Ban ${participantName} from rejoining this room`}
+              title={t.moderation.banTooltip(participantName)}
             >
               <svg
                 width="14"
@@ -198,7 +200,7 @@ export function ParticipantModerationMenu({
                 <circle cx="12" cy="12" r="9" />
                 <line x1="5.6" y1="5.6" x2="18.4" y2="18.4" />
               </svg>
-              <span>Ban</span>
+              <span>{t.moderation.ban}</span>
             </button>
           </div>,
           document.body,

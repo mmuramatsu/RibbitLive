@@ -9,6 +9,7 @@ import {
   type PeerRole,
   type SessionDescriptionPayload,
 } from '@ribbitlive/shared';
+import { getActiveMessages } from '../i18n/LanguageContext';
 import {
   isNativeAudioAvailable,
   prepareNativeAudioContext,
@@ -551,14 +552,12 @@ export class WebRTCManager {
       console.error('[Ribbit Live] Native broadcaster start failed:', err);
 
       if (request.fallbackToBrowserOnFailure) {
-        this.callbacks.onError(
-          `Native capture failed (${detail}). Falling back to browser capture...`,
-        );
+        this.callbacks.onError(getActiveMessages().errors.nativeStartFallback(detail));
         const legacyPreset: CapturePreset['id'] = preset.maxFps >= 60 ? '1080p60' : '1080p30';
         return this.startSharing(legacyPreset, request.audioChoice);
       }
 
-      this.callbacks.onError(`Could not start native screen capture: ${detail}`);
+      this.callbacks.onError(getActiveMessages().errors.nativeStartFailed(detail));
       return false;
     }
   }
@@ -595,7 +594,7 @@ export class WebRTCManager {
       return true;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      this.callbacks.onError(`Could not switch screen source: ${detail}`);
+      this.callbacks.onError(getActiveMessages().errors.nativeSwitchFailed(detail));
       return false;
     }
   }
@@ -618,13 +617,14 @@ export class WebRTCManager {
     targetLabel: string | null,
     targetPid: number | null,
   ): string {
+    const labels = getActiveMessages().audioLabels;
     if (mode === 'app-loopback') {
-      return `${targetLabel ?? `PID ${targetPid ?? ''}`} (app only)`;
+      return labels.appOnly(targetLabel ?? `PID ${targetPid ?? ''}`);
     }
     if (mode === 'process-loopback') {
-      return 'System (no echo)';
+      return labels.systemNoEcho;
     }
-    return 'System audio';
+    return labels.systemAudio;
   }
 
   private async resolveDesktopAudioTarget(
@@ -793,10 +793,11 @@ export class WebRTCManager {
             return null;
           }
           console.error('[Ribbit Live] getDisplayMedia fallback failed:', fallbackErr);
+          const errors = getActiveMessages().errors;
           const name = fallbackErr instanceof DOMException ? fallbackErr.name : 'Error';
           const message =
-            fallbackErr instanceof Error ? fallbackErr.message : 'Failed to start screen capture.';
-          this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
+            fallbackErr instanceof Error ? fallbackErr.message : errors.failedToStartCapture;
+          this.callbacks.onError(errors.captureScreenFailed(name, message));
           return null;
         }
       } else if (!useNativeAudio && err instanceof DOMException && err.name === 'NotReadableError') {
@@ -814,23 +815,20 @@ export class WebRTCManager {
             return null;
           }
           console.error('[Ribbit Live] Video-only getDisplayMedia retry failed:', retryErr);
+          const errors = getActiveMessages().errors;
           const name = retryErr instanceof DOMException ? retryErr.name : 'Error';
           const message =
-            retryErr instanceof Error ? retryErr.message : 'Failed to start screen capture.';
-          this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
+            retryErr instanceof Error ? retryErr.message : errors.failedToStartCapture;
+          this.callbacks.onError(errors.captureScreenFailed(name, message));
           return null;
         }
-        audioWarning =
-          'Sharing video without audio: the browser could not start the system audio source. ' +
-          'Your default Windows playback device is likely set to 5.1/7.1 surround, which ' +
-          'Chromium cannot loopback-capture. Set it to 2-channel Stereo (Sound settings / ' +
-          'mmsys.cpl > Configure, or disable 7.1 Surround in Logitech G HUB), or share a ' +
-          'browser tab with "Share tab audio" instead.';
+        audioWarning = getActiveMessages().errors.surroundingAudioFallback;
       } else {
         console.error('[Ribbit Live] getDisplayMedia failed:', err);
+        const errors = getActiveMessages().errors;
         const name = err instanceof DOMException ? err.name : 'Error';
-        const message = err instanceof Error ? err.message : 'Failed to start screen capture.';
-        this.callbacks.onError(`Could not capture screen (${name}): ${message}`);
+        const message = err instanceof Error ? err.message : errors.failedToStartCapture;
+        this.callbacks.onError(errors.captureScreenFailed(name, message));
         return null;
       }
     }
@@ -838,7 +836,7 @@ export class WebRTCManager {
     const videoTrack = stream.getVideoTracks()[0];
     if (!videoTrack) {
       stream.getTracks().forEach((track) => track.stop());
-      this.callbacks.onError('No video track was returned by the display capture picker.');
+      this.callbacks.onError(getActiveMessages().errors.noVideoTrack);
       return null;
     }
 
@@ -858,9 +856,7 @@ export class WebRTCManager {
     audioChoice: DesktopAudioChoice = { kind: 'auto' },
   ): Promise<boolean> {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
-      this.callbacks.onError(
-        'Screen capture is unavailable. Modern browsers require HTTPS (or http://localhost) for getDisplayMedia().',
-      );
+      this.callbacks.onError(getActiveMessages().errors.captureUnavailable);
       return false;
     }
 
@@ -920,7 +916,7 @@ export class WebRTCManager {
       } catch (err) {
         console.warn('[Ribbit Live] Native audio capture failed, sharing video-only:', err);
         const detail = err instanceof Error ? err.message : String(err);
-        audioWarning = `Sharing video without audio: native audio capture failed (${detail}).`;
+        audioWarning = getActiveMessages().errors.nativeAudioFailed(detail);
       }
     } else {
       cleanupPreparedAudio();
@@ -1085,7 +1081,7 @@ export class WebRTCManager {
         } catch (err) {
           console.warn('[Ribbit Live] Failed to start native audio during Change Source:', err);
           const detail = err instanceof Error ? err.message : String(err);
-          audioWarning = `Switched video without audio: native audio failed (${detail}).`;
+          audioWarning = getActiveMessages().errors.switchNativeAudioFailed(detail);
         }
       }
     } else {
@@ -1204,7 +1200,7 @@ export class WebRTCManager {
         return true;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        this.callbacks.onError(`Could not switch audio source: ${detail}`);
+        this.callbacks.onError(getActiveMessages().errors.switchAudioFailed(detail));
         return false;
       }
     }
@@ -1242,7 +1238,7 @@ export class WebRTCManager {
         return true;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        this.callbacks.onError(`Could not enable audio source: ${detail}`);
+        this.callbacks.onError(getActiveMessages().errors.enableAudioFailed(detail));
         return false;
       }
     }
@@ -1269,7 +1265,7 @@ export class WebRTCManager {
       return true;
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      this.callbacks.onError(`Could not switch audio source: ${detail}`);
+      this.callbacks.onError(getActiveMessages().errors.switchAudioFailed(detail));
       return false;
     }
   }
@@ -1284,7 +1280,8 @@ export class WebRTCManager {
         this.notifySharingState();
         void this.pollNativeBroadcastStats(true);
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Failed to connect viewer.';
+        const message =
+          err instanceof Error ? err.message : getActiveMessages().errors.connectViewerFailed;
         this.callbacks.onError(message);
       }
       return;
@@ -1359,7 +1356,8 @@ export class WebRTCManager {
     } catch (err) {
       this.closeOutboundConnection(viewerId);
       this.notifySharingState();
-      const message = err instanceof Error ? err.message : 'Failed to create WebRTC offer.';
+      const message =
+        err instanceof Error ? err.message : getActiveMessages().errors.createOfferFailed;
       this.callbacks.onError(message);
     }
   }
@@ -1370,7 +1368,8 @@ export class WebRTCManager {
       try {
         await handleNativeAnswer(viewerId, sdp.sdp);
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Failed to apply SDP answer.';
+        const message =
+          err instanceof Error ? err.message : getActiveMessages().errors.applyAnswerFailed;
         this.callbacks.onError(message);
       }
       return;
@@ -1392,7 +1391,8 @@ export class WebRTCManager {
         await this.applyBrowserViewerConstraints(slot);
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to apply SDP answer.';
+      const message =
+        err instanceof Error ? err.message : getActiveMessages().errors.applyAnswerFailed;
       this.callbacks.onError(message);
     }
   }
@@ -1678,7 +1678,7 @@ export class WebRTCManager {
       pc.addEventListener('connectionstatechange', () => {
         if (this.inboundSlot !== slot) return;
         if (pc.connectionState === 'failed') {
-          this.callbacks.onError('Peer connection failed. Try watching the stream again.');
+          this.callbacks.onError(getActiveMessages().errors.peerConnectionFailed);
           this.stopWatching(true);
         } else if (pc.connectionState === 'closed') {
           this.stopWatching(false);
@@ -1724,7 +1724,8 @@ export class WebRTCManager {
       }
     } catch (err) {
       this.stopWatching(true);
-      const message = err instanceof Error ? err.message : 'Failed to negotiate WebRTC answer.';
+      const message =
+        err instanceof Error ? err.message : getActiveMessages().errors.negotiateAnswerFailed;
       this.callbacks.onError(message);
     }
   }

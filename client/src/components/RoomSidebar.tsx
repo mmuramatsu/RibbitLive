@@ -6,6 +6,7 @@ import {
   type CapturePreset,
   type RoomParticipant,
 } from '@ribbitlive/shared';
+import { useI18n, type Messages } from '../i18n/LanguageContext';
 import {
   isNativeAudioAvailable,
   listAudioApps,
@@ -61,9 +62,13 @@ interface RoomSidebarProps {
   onLeaveRoom: () => void;
 }
 
-function getNoAudioHint(surface: CaptureSurface | null, isDesktop: boolean): string {
+function getNoAudioHint(
+  surface: CaptureSurface | null,
+  isDesktop: boolean,
+  hints: Messages['sidebar']['noAudioHint'],
+): string {
   if (isDesktop) {
-    return 'Audio sharing is off (or unavailable). Pick an app or "Auto" under Audio Source to enable audio live without disconnecting viewers.';
+    return hints.desktop;
   }
   const isFirefox =
     typeof navigator !== 'undefined' &&
@@ -71,18 +76,18 @@ function getNoAudioHint(surface: CaptureSurface | null, isDesktop: boolean): str
     !/seamonkey/i.test(navigator.userAgent);
 
   if (isFirefox) {
-    return 'Firefox does not support system or tab audio capture in getDisplayMedia() on Windows. Use Chrome or Edge to share audio.';
+    return hints.firefox;
   }
   if (surface === 'window') {
-    return 'You shared an application window without audio. Most browsers cannot capture audio from an individual window (or default system audio OFF). To include VLC/app audio, click Change Source, choose "Entire Screen", and toggle "Also share system audio" ON.';
+    return hints.window;
   }
   if (surface === 'monitor') {
-    return 'You shared Entire Screen without audio. Click Change Source, pick your screen, and turn ON the "Also share system audio" switch at the bottom of the browser prompt.';
+    return hints.monitor;
   }
   if (surface === 'browser') {
-    return 'You shared a browser tab without audio. Click Change Source and ensure "Also share tab audio" is toggled ON in the browser prompt.';
+    return hints.browser;
   }
-  return 'No audio track was captured by the browser. Click Change Source and toggle "Also share tab/system audio" ON (or use Entire Screen / Browser Tab).';
+  return hints.default;
 }
 
 function formatAppOptionLabel(app: AudioAppInfo): string {
@@ -142,6 +147,7 @@ export function RoomSidebar({
   onUnbanUser,
   onLeaveRoom,
 }: RoomSidebarProps) {
+  const { t } = useI18n();
   const [legacyPresetId, setLegacyPresetId] = useState<CapturePreset['id']>('1080p30');
   const [nativePresetId, setNativePresetId] = useState<NativeQualityPresetId>('1080p60');
   const [nativeBitrateKbps, setNativeBitrateKbps] = useState<number>(6000);
@@ -264,7 +270,7 @@ export function RoomSidebar({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      window.prompt('Copy room invite link:', inviteUrl);
+      window.prompt(t.sidebar.copyInvitePrompt, inviteUrl);
     }
   };
 
@@ -276,15 +282,15 @@ export function RoomSidebar({
     return (
       <div className="audio-source-picker">
         <div className="audio-source-header">
-          <label htmlFor="desktop-audio-source">Audio Source</label>
+          <label htmlFor="desktop-audio-source">{t.sidebar.audioSource}</label>
           <button
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={() => void refreshApps()}
             disabled={isRefreshingApps}
-            title="Refresh running apps"
+            title={t.sidebar.refreshAppsTitle}
           >
-            {isRefreshingApps ? '...' : 'Refresh'}
+            {isRefreshingApps ? '...' : t.common.refresh}
           </button>
         </div>
         <select
@@ -293,14 +299,14 @@ export function RoomSidebar({
           onFocus={() => void refreshApps()}
           onChange={(e) => void handleAudioSourceChange(e.target.value)}
         >
-          <option value="auto">Auto (shared window only, else all)</option>
-          <option value="all">All system audio (except Ribbit Live)</option>
-          <option value="off">Off (video only)</option>
+          <option value="auto">{t.sidebar.audioAuto}</option>
+          <option value="all">{t.sidebar.audioAll}</option>
+          <option value="off">{t.sidebar.audioOff}</option>
           {selectedPid !== null && !hasSelectedApp && (
-            <option value={audioSourceValue}>App (PID {selectedPid})</option>
+            <option value={audioSourceValue}>{t.sidebar.audioAppPid(selectedPid)}</option>
           )}
           {audioApps.length > 0 && (
-            <optgroup label="Specific App Only (excludes Discord / other)">
+            <optgroup label={t.sidebar.audioAppsGroup}>
               {audioApps.map((app) => (
                 <option key={app.pid} value={`pid:${app.pid}`}>
                   {formatAppOptionLabel(app)}
@@ -341,7 +347,7 @@ export function RoomSidebar({
 
     const hwTierSuffix =
       broadcastStats.hwSingleEncode && broadcastStats.activeHwTiers > 1
-        ? ` (HW · ${broadcastStats.activeHwTiers} tiers)`
+        ? t.sidebar.hwTiers(broadcastStats.activeHwTiers)
         : broadcastStats.isHardwareEncoder
           ? ' (HW)'
           : '';
@@ -351,18 +357,18 @@ export function RoomSidebar({
 
     return (
       <>
-        <div className="native-stats-box" title="Native Rust capture & WebRTC encoder stats">
+        <div className="native-stats-box" title={t.sidebar.nativeStatsTooltip}>
           {activeSourceTitle && (
             <div className="native-source-line" title={activeSourceTitle}>
-              Source: <strong>{activeSourceTitle}</strong>
+              {t.sidebar.sourceLabel} <strong>{activeSourceTitle}</strong>
             </div>
           )}
           <div className="native-stats-metrics">
-            {width > 0 && height > 0 ? `${width}×${height}` : 'Capturing'}
+            {width > 0 && height > 0 ? `${width}×${height}` : t.sidebar.capturing}
             {isStandby
-              ? ' · Standby'
+              ? ` · ${t.common.standby}`
               : allViewersHidden
-                ? ' · Paused (hidden)'
+                ? t.sidebar.pausedHidden
                 : ` · ${fps} fps`}
             {broadcastStats.totalBitrateKbps > 0
               ? ` · ${formatBitrateKbps(broadcastStats.totalBitrateKbps)}`
@@ -373,13 +379,11 @@ export function RoomSidebar({
         </div>
         {hasMixedHwSw ? (
           <p className="mesh-warning">
-            GPU encode session limit reached: {swViewers.length} of {activeEncoders.length}{' '}
-            viewers fell back to software encoding. Lowering FPS or resolution reduces CPU usage.
+            {t.sidebar.gpuLimitWarning(swViewers.length, activeEncoders.length)}
           </p>
         ) : cpuLimitedSw.length > 0 ? (
           <p className="mesh-warning">
-            CPU-limited software encoding ({cpuLimitedSw[0]?.encoderImplementation || 'SW'}).
-            Consider switching to 30 fps or 1080p.
+            {t.sidebar.cpuLimitWarning(cpuLimitedSw[0]?.encoderImplementation || 'SW')}
           </p>
         ) : null}
       </>
@@ -388,12 +392,15 @@ export function RoomSidebar({
 
   return (
     <>
-      <aside className="room-sidebar" aria-label="Room Sidebar">
+      <aside className="room-sidebar" aria-label={t.sidebar.ariaLabel}>
         {/* Header: Room ID + Copy Invite Link (SRS Section 6) */}
         <header className="sidebar-header">
           <div className="sidebar-room-meta">
             <div className="room-title-row">
-              <span className={`conn-dot conn-${connectionState}`} title={`Signaling: ${connectionState}`} />
+              <span
+                className={`conn-dot conn-${connectionState}`}
+                title={t.sidebar.signalingTooltip(t.common.connectionState[connectionState])}
+              />
               <h2 className="room-id-heading" title={roomId}>
                 {roomId}
               </h2>
@@ -404,9 +411,9 @@ export function RoomSidebar({
                 type="button"
                 className="btn btn-ghost btn-xs"
                 onClick={onLeaveRoom}
-                title="Leave room"
+                title={t.sidebar.leaveTitle}
               >
-                Leave
+                {t.sidebar.leave}
               </button>
             </div>
           </div>
@@ -416,7 +423,7 @@ export function RoomSidebar({
             className="btn btn-secondary btn-full btn-sm"
             onClick={() => void handleCopyInvite()}
           >
-            {copied ? 'Invite Link Copied!' : 'Copy Invite Link'}
+            {copied ? t.sidebar.inviteCopied : t.sidebar.copyInvite}
           </button>
         </header>
 
@@ -436,34 +443,34 @@ export function RoomSidebar({
                   }
                 }}
               >
-                Share Screen
+                {t.sidebar.shareScreen}
               </button>
 
               {useNativeMode ? (
                 <>
                   <label className="preset-picker">
-                    <span>Quality Preset</span>
+                    <span>{t.sidebar.qualityPreset}</span>
                     <select
                       value={nativePresetId}
                       onChange={(e) => setNativePresetId(e.target.value as NativeQualityPresetId)}
                     >
                       {Object.values(NATIVE_QUALITY_PRESETS).map((preset) => (
                         <option key={preset.id} value={preset.id}>
-                          {preset.label}
+                          {t.presets[preset.id]}
                         </option>
                       ))}
                     </select>
                   </label>
 
                   <label className="preset-picker">
-                    <span>Max Bitrate</span>
+                    <span>{t.sidebar.maxBitrate}</span>
                     <select
                       value={nativeBitrateKbps}
                       onChange={(e) => setNativeBitrateKbps(Number(e.target.value))}
                     >
                       {NATIVE_BITRATE_OPTIONS.map((opt) => (
                         <option key={opt.kbps} value={opt.kbps}>
-                          {opt.label}
+                          {t.bitrates[opt.kbps]}
                         </option>
                       ))}
                     </select>
@@ -471,14 +478,14 @@ export function RoomSidebar({
                 </>
               ) : (
                 <label className="preset-picker">
-                  <span>Capture Target</span>
+                  <span>{t.sidebar.captureTarget}</span>
                   <select
                     value={legacyPresetId}
                     onChange={(e) => setLegacyPresetId(e.target.value as CapturePreset['id'])}
                   >
                     {Object.values(CAPTURE_PRESETS).map((preset) => (
                       <option key={preset.id} value={preset.id}>
-                        {preset.label}
+                        {t.presets[preset.id]}
                       </option>
                     ))}
                   </select>
@@ -490,14 +497,14 @@ export function RoomSidebar({
               {nativeBroadcasterAvailable && (
                 <label
                   className="legacy-toggle"
-                  title="Switch between native borderless Windows capture (no popup) and WebView2 getDisplayMedia()"
+                  title={t.sidebar.legacyToggleTooltip}
                 >
                   <input
                     type="checkbox"
                     checked={useLegacyCapture}
                     onChange={(e) => toggleLegacyCapture(e.target.checked)}
                   />
-                  <span>Use browser capture (legacy)</span>
+                  <span>{t.sidebar.legacyToggleLabel}</span>
                 </label>
               )}
             </>
@@ -514,27 +521,27 @@ export function RoomSidebar({
                       void onChangeSource(legacyPresetId, parseAudioChoice(audioSourceValue));
                     }
                   }}
-                  title="Switch screen or window without disconnecting viewers"
+                  title={t.sidebar.changeScreenTitle}
                 >
-                  Change Screen
+                  {t.sidebar.changeScreen}
                 </button>
                 <button
                   type="button"
                   className="btn btn-danger btn-full"
                   onClick={onStopSharing}
                 >
-                  Stop Sharing
+                  {t.sidebar.stopSharing}
                 </button>
               </div>
               <div className="sharing-meta">
                 <span className="live-dot" aria-hidden="true" />
                 <span>
-                  {isNativeBroadcasting ? 'Native Live' : 'Broadcasting'} · {activeViewerCount}{' '}
-                  {activeViewerCount === 1 ? 'viewer' : 'viewers'}
+                  {isNativeBroadcasting ? t.sidebar.nativeLive : t.sidebar.broadcasting} ·{' '}
+                  {activeViewerCount} {t.common.viewer(activeViewerCount)}
                 </span>
                 {hasLocalAudio && (
-                  <span className="audio-pill" title={localAudioLabel ?? 'Audio active'}>
-                    {localAudioLabel ? `Audio: ${localAudioLabel}` : 'Audio ON'}
+                  <span className="audio-pill" title={localAudioLabel ?? t.sidebar.audioActiveTooltip}>
+                    {localAudioLabel ? t.sidebar.audioPillLabel(localAudioLabel) : t.common.audioOn}
                   </span>
                 )}
               </div>
@@ -544,7 +551,7 @@ export function RoomSidebar({
               {isNativeBroadcasting ? (
                 <>
                   <label className="preset-picker">
-                    <span>Quality Preset</span>
+                    <span>{t.sidebar.qualityPreset}</span>
                     <select
                       value={nativePresetId}
                       onChange={(e) =>
@@ -553,21 +560,21 @@ export function RoomSidebar({
                     >
                       {Object.values(NATIVE_QUALITY_PRESETS).map((preset) => (
                         <option key={preset.id} value={preset.id}>
-                          {preset.label}
+                          {t.presets[preset.id]}
                         </option>
                       ))}
                     </select>
                   </label>
 
                   <label className="preset-picker">
-                    <span>Max Bitrate</span>
+                    <span>{t.sidebar.maxBitrate}</span>
                     <select
                       value={nativeBitrateKbps}
                       onChange={(e) => void handleNativeBitrateChange(Number(e.target.value))}
                     >
                       {NATIVE_BITRATE_OPTIONS.map((opt) => (
                         <option key={opt.kbps} value={opt.kbps}>
-                          {opt.label}
+                          {t.bitrates[opt.kbps]}
                         </option>
                       ))}
                     </select>
@@ -575,14 +582,14 @@ export function RoomSidebar({
                 </>
               ) : (
                 <label className="preset-picker">
-                  <span>Capture Target</span>
+                  <span>{t.sidebar.captureTarget}</span>
                   <select
                     value={legacyPresetId}
                     onChange={(e) => setLegacyPresetId(e.target.value as CapturePreset['id'])}
                   >
                     {Object.values(CAPTURE_PRESETS).map((preset) => (
                       <option key={preset.id} value={preset.id}>
-                        {preset.label}
+                        {t.presets[preset.id]}
                       </option>
                     ))}
                   </select>
@@ -593,7 +600,9 @@ export function RoomSidebar({
 
               {!hasLocalAudio && (
                 <div className="mesh-warning">
-                  <p style={{ margin: '0 0 0.5rem' }}>{getNoAudioHint(captureSurface, isDesktop)}</p>
+                  <p style={{ margin: '0 0 0.5rem' }}>
+                    {getNoAudioHint(captureSurface, isDesktop, t.sidebar.noAudioHint)}
+                  </p>
                   {!isDesktop && (
                     <button
                       type="button"
@@ -602,16 +611,14 @@ export function RoomSidebar({
                         void onChangeSource(legacyPresetId, parseAudioChoice(audioSourceValue))
                       }
                     >
-                      Change Source
+                      {t.sidebar.changeSource}
                     </button>
                   )}
                 </div>
               )}
               {activeViewerCount > ROOM_LIMITS.recommendedMaxViewersPerBroadcaster && (
                 <p className="mesh-warning">
-                  P2P mesh uploads separately per viewer; &gt;
-                  {ROOM_LIMITS.recommendedMaxViewersPerBroadcaster} viewers may saturate upload
-                  bandwidth.
+                  {t.sidebar.meshWarning(ROOM_LIMITS.recommendedMaxViewersPerBroadcaster)}
                 </p>
               )}
             </div>
@@ -621,7 +628,7 @@ export function RoomSidebar({
         {/* Participant List (SRS Section 6 & FR-1.2) */}
         <section className="sidebar-roster">
           <div className="roster-header">
-            <span>Participants</span>
+            <span>{t.sidebar.participants}</span>
             <span className="roster-count">{participants.length}</span>
           </div>
 
@@ -639,18 +646,18 @@ export function RoomSidebar({
                     <div className="roster-user-info">
                       <span className="roster-name">
                         {participant.name}
-                        {isSelf && <span className="self-tag"> (You)</span>}
+                        {isSelf && <span className="self-tag">{t.sidebar.youTag}</span>}
                       </span>
                       <span className="roster-status">
                         {participant.isOwner && (
-                          <span className="owner-badge" title="Room Owner">
-                            OWNER
+                          <span className="owner-badge" title={t.sidebar.roomOwnerTitle}>
+                            {t.common.owner}
                           </span>
                         )}
                         {participant.isSharing ? (
-                          <span className="live-badge">LIVE</span>
+                          <span className="live-badge">{t.common.live}</span>
                         ) : (
-                          <span className="idle-label">Idle</span>
+                          <span className="idle-label">{t.common.idle}</span>
                         )}
                       </span>
                     </div>
@@ -667,7 +674,7 @@ export function RoomSidebar({
                             : onWatchBroadcaster(participant.id)
                         }
                       >
-                        {isWatchingThis ? 'Watching' : 'Watch'}
+                        {isWatchingThis ? t.sidebar.watching : t.sidebar.watch}
                       </button>
                     )}
 
@@ -694,7 +701,7 @@ export function RoomSidebar({
           {isOwner && bannedUsers.length > 0 && (
             <div className="banned-section">
               <div className="roster-header banned-header">
-                <span>Banned</span>
+                <span>{t.sidebar.banned}</span>
                 <span className="roster-count">{bannedUsers.length}</span>
               </div>
               <ul className="banned-list">
@@ -707,9 +714,9 @@ export function RoomSidebar({
                       type="button"
                       className="btn btn-secondary btn-xs"
                       onClick={() => onUnbanUser(banned.banId)}
-                      title={`Unban ${banned.name}`}
+                      title={t.sidebar.unbanTitle(banned.name)}
                     >
-                      Unban
+                      {t.sidebar.unban}
                     </button>
                   </li>
                 ))}

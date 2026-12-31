@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useI18n } from '../i18n/LanguageContext';
 import type { AudioAppInfo, DesktopAudioChoice } from '../services/nativeAudio';
 import {
   listCaptureSources,
@@ -47,6 +48,7 @@ export function SourcePicker({
   onCancel,
   onUseLegacyPicker,
 }: SourcePickerProps) {
+  const { t } = useI18n();
   const [sources, setSources] = useState<CaptureSource[]>([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -74,11 +76,11 @@ export function SourcePicker({
         return firstWindow?.id ?? list[0]?.id ?? null;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to list screens and windows.');
+      setError(err instanceof Error ? err.message : t.sourcePicker.listFailed);
     } finally {
       setLoading(false);
     }
-  }, [currentSourceId, onRefreshAudioApps]);
+  }, [currentSourceId, onRefreshAudioApps, t.sourcePicker.listFailed]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -155,7 +157,7 @@ export function SourcePicker({
         audioSourceValue: audioValue,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start screen capture.');
+      setError(err instanceof Error ? err.message : t.sourcePicker.startFailed);
     } finally {
       setSubmitting(false);
     }
@@ -168,8 +170,8 @@ export function SourcePicker({
   const autoAudioPreview =
     audioValue === 'auto' && selectedSource
       ? selectedSource.kind === 'window'
-        ? `Auto audio: isolates ${selectedSource.appName} only`
-        : 'Auto audio: captures all system audio except Ribbit Live'
+        ? t.sourcePicker.autoAudioWindow(selectedSource.appName)
+        : t.sourcePicker.autoAudioSystem
       : null;
 
   return (
@@ -188,7 +190,7 @@ export function SourcePicker({
         <header className="picker-header">
           <div>
             <h2 id="source-picker-title">
-              {mode === 'change' ? 'Switch Screen or Window' : 'Share Your Screen'}
+              {mode === 'change' ? t.sourcePicker.titleChange : t.sourcePicker.titleStart}
             </h2>
           </div>
           <div className="picker-header-actions">
@@ -198,14 +200,14 @@ export function SourcePicker({
               onClick={() => void loadSources()}
               disabled={loading || submitting}
             >
-              {loading ? 'Refreshing...' : 'Refresh'}
+              {loading ? t.common.refreshing : t.common.refresh}
             </button>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
               onClick={onCancel}
               disabled={submitting}
-              aria-label="Close picker"
+              aria-label={t.sourcePicker.closePicker}
             >
               ✕
             </button>
@@ -225,7 +227,8 @@ export function SourcePicker({
               }
             }}
           >
-            Applications <span className="picker-tab-count">{windows.length}</span>
+            {t.sourcePicker.tabApplications}{' '}
+            <span className="picker-tab-count">{windows.length}</span>
           </button>
           <button
             type="button"
@@ -239,7 +242,8 @@ export function SourcePicker({
               }
             }}
           >
-            Screens <span className="picker-tab-count">{monitors.length}</span>
+            {t.sourcePicker.tabScreens}{' '}
+            <span className="picker-tab-count">{monitors.length}</span>
           </button>
         </div>
 
@@ -249,14 +253,14 @@ export function SourcePicker({
           {loading && sources.length === 0 ? (
             <div className="picker-empty">
               <div className="spinner" aria-hidden="true" />
-              <p>Scanning monitors and open windows...</p>
+              <p>{t.sourcePicker.scanning}</p>
             </div>
           ) : visibleSources.length === 0 ? (
             <div className="picker-empty">
               <p>
                 {activeTab === 'window'
-                  ? 'No capturable application windows detected. Open an app and click Refresh.'
-                  : 'No monitors detected.'}
+                  ? t.sourcePicker.emptyWindows
+                  : t.sourcePicker.emptyMonitors}
               </p>
             </div>
           ) : (
@@ -277,7 +281,9 @@ export function SourcePicker({
                         <img src={src.thumbnail} alt="" draggable={false} />
                       ) : (
                         <div className="source-thumb-placeholder">
-                          <span>{src.width === 0 ? 'Minimized Window' : src.appName}</span>
+                          <span>
+                            {src.width === 0 ? t.sourcePicker.minimizedWindow : src.appName}
+                          </span>
                         </div>
                       )}
                       {src.width > 0 && src.height > 0 && (
@@ -285,7 +291,7 @@ export function SourcePicker({
                           {src.width}×{src.height}
                         </span>
                       )}
-                      {isCurrent && <span className="source-live-badge">ACTIVE</span>}
+                      {isCurrent && <span className="source-live-badge">{t.common.active}</span>}
                     </div>
                     <div className="source-meta">
                       <span className="source-title" title={src.title}>
@@ -295,8 +301,8 @@ export function SourcePicker({
                         {src.kind === 'window'
                           ? src.appName
                           : src.isPrimary
-                            ? 'Primary display'
-                            : 'Display'}
+                            ? t.sourcePicker.primaryDisplay
+                            : t.sourcePicker.display}
                       </span>
                     </div>
                   </button>
@@ -308,7 +314,7 @@ export function SourcePicker({
 
         <section className="picker-settings">
           <label className="picker-setting-field">
-            <span>Resolution &amp; FPS</span>
+            <span>{t.sourcePicker.resolutionAndFps}</span>
             <select
               value={presetId}
               onChange={(e) => setPresetId(e.target.value as NativeQualityPresetId)}
@@ -316,14 +322,14 @@ export function SourcePicker({
             >
               {Object.values(NATIVE_QUALITY_PRESETS).map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.label}
+                  {t.presets[p.id]}
                 </option>
               ))}
             </select>
           </label>
 
           <label className="picker-setting-field">
-            <span>Max Bitrate</span>
+            <span>{t.sourcePicker.maxBitrate}</span>
             <select
               value={bitrateKbps}
               onChange={(e) => setBitrateKbps(Number(e.target.value))}
@@ -331,7 +337,7 @@ export function SourcePicker({
             >
               {NATIVE_BITRATE_OPTIONS.map((opt) => (
                 <option key={opt.kbps} value={opt.kbps}>
-                  {opt.label}
+                  {t.bitrates[opt.kbps]}
                 </option>
               ))}
             </select>
@@ -339,32 +345,32 @@ export function SourcePicker({
 
           {mode === 'start' && (
             <label className="picker-setting-field">
-              <span>Codec</span>
+              <span>{t.sourcePicker.codec}</span>
               <select
                 value={codec}
                 onChange={(e) => setCodec(e.target.value as NativeCodecChoice)}
                 disabled={submitting}
               >
-                <option value="auto">Auto (VP9 30fps / VP8 60fps)</option>
-                <option value="vp8">VP8 (Fastest / 60fps)</option>
-                <option value="vp9">VP9 (Sharpest text)</option>
-                <option value="h264">H.264</option>
+                <option value="auto">{t.sourcePicker.codecAuto}</option>
+                <option value="vp8">{t.sourcePicker.codecVp8}</option>
+                <option value="vp9">{t.sourcePicker.codecVp9}</option>
+                <option value="h264">{t.sourcePicker.codecH264}</option>
               </select>
             </label>
           )}
 
           <label className="picker-setting-field">
-            <span>Audio Source</span>
+            <span>{t.sourcePicker.audioSource}</span>
             <select
               value={audioValue}
               onChange={(e) => setAudioValue(e.target.value)}
               disabled={submitting}
             >
-              <option value="auto">Auto (shared window only, else all)</option>
-              <option value="all">All system audio (except Ribbit Live)</option>
-              <option value="off">Off (video only)</option>
+              <option value="auto">{t.sidebar.audioAuto}</option>
+              <option value="all">{t.sidebar.audioAll}</option>
+              <option value="off">{t.sidebar.audioOff}</option>
               {audioApps.length > 0 && (
-                <optgroup label="Specific App Only">
+                <optgroup label={t.sourcePicker.audioAppsGroup}>
                   {audioApps.map((app) => (
                     <option key={app.pid} value={`pid:${app.pid}`}>
                       {app.isPlaying ? '🔊 ' : app.hasAudioSession ? '• ' : ''}
@@ -391,7 +397,7 @@ export function SourcePicker({
                 onClick={onUseLegacyPicker}
                 disabled={submitting}
               >
-                Use browser capture (legacy)
+                {t.sidebar.legacyToggleLabel}
               </button>
             )}
           </div>
@@ -402,7 +408,7 @@ export function SourcePicker({
               onClick={onCancel}
               disabled={submitting}
             >
-              Cancel
+              {t.common.cancel}
             </button>
             <button
               type="button"
@@ -412,11 +418,11 @@ export function SourcePicker({
             >
               {submitting
                 ? mode === 'change'
-                  ? 'Switching...'
-                  : 'Starting...'
+                  ? t.sourcePicker.switching
+                  : t.sourcePicker.starting
                 : mode === 'change'
-                  ? 'Switch Screen'
-                  : 'Go Live'}
+                  ? t.sourcePicker.switchScreen
+                  : t.sourcePicker.goLive}
             </button>
           </div>
         </footer>

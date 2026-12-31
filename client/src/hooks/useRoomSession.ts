@@ -5,6 +5,7 @@ import type {
   RoomParticipant,
   ServerToClientMessage,
 } from '@ribbitlive/shared';
+import { getActiveMessages } from '../i18n/LanguageContext';
 import type { DesktopAudioChoice } from '../services/nativeAudio';
 import {
   isNativeBroadcasterSupported,
@@ -133,7 +134,7 @@ export function useRoomSession(
       onStateChange: (state) => {
         setConnectionState(state);
         if (state === 'error') {
-          const msg = 'Signaling connection error. Ensure the signaling server is running.';
+          const msg = getActiveMessages().errors.signalingConnection;
           if (!hasJoinedRef.current) {
             failBeforeJoin(msg);
           } else {
@@ -245,15 +246,25 @@ export function useRoomSession(
             handledTerminalExitRef.current = true;
             webrtc.destroy();
             signaling.disconnect();
-            onModeratedRef.current?.(message.payload.message);
+            const msgs = getActiveMessages();
+            const notice =
+              message.payload.action === 'kicked'
+                ? msgs.moderation.kickedNotice(message.payload.roomId)
+                : msgs.moderation.bannedNotice(message.payload.roomId);
+            onModeratedRef.current?.(notice);
             break;
           }
 
           case 'error': {
+            const serverCodes = getActiveMessages().errors.serverCodes;
+            const localized =
+              message.payload.code in serverCodes
+                ? serverCodes[message.payload.code as keyof typeof serverCodes]
+                : message.payload.message;
             if (!hasJoinedRef.current) {
-              failBeforeJoin(message.payload.message);
+              failBeforeJoin(localized);
             } else {
-              setErrorMessage(message.payload.message);
+              setErrorMessage(localized);
             }
             break;
           }
@@ -261,7 +272,7 @@ export function useRoomSession(
       },
       onClose: () => {
         if (!hasJoinedRef.current && !cancelled && !handledTerminalExitRef.current) {
-          failBeforeJoin('Connection closed before joining the room.');
+          failBeforeJoin(getActiveMessages().errors.closedBeforeJoin);
           return;
         }
         webrtcRef.current?.destroy();

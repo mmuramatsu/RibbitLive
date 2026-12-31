@@ -1,4 +1,5 @@
 import { useRoomSession } from '../hooks/useRoomSession';
+import { useI18n } from '../i18n/LanguageContext';
 import { MainStage } from './MainStage';
 import { RoomSidebar } from './RoomSidebar';
 
@@ -17,6 +18,7 @@ export function RoomView({
   onModerated,
   onJoined,
 }: RoomViewProps) {
+  const { t } = useI18n();
   const session = useRoomSession(roomId, userName, onModerated, onJoined);
 
   if (!session.hasJoined) {
@@ -35,9 +37,9 @@ export function RoomView({
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={session.dismissError}
-            aria-label="Dismiss error"
+            aria-label={t.roomView.dismissError}
           >
-            Dismiss
+            {t.common.dismiss}
           </button>
         </div>
       )}

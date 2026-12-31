@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RoomParticipant } from '@ribbitlive/shared';
+import { useI18n } from '../i18n/LanguageContext';
 import type { StreamStats } from '../services/webrtcManager';
 
 interface MainStageProps {
@@ -32,6 +33,7 @@ export function MainStage({
   onStopWatching,
   onViewerConstraintsChange,
 }: MainStageProps) {
+  const { t } = useI18n();
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const onConstraintsRef = useRef(onViewerConstraintsChange);
@@ -292,7 +294,7 @@ export function MainStage({
   const effectiveHasAudio = hasRemoteAudio || Boolean(streamStats?.hasAudioTrack);
 
   return (
-    <section className="main-stage" ref={stageContainerRef} aria-label="Main Stage">
+    <section className="main-stage" ref={stageContainerRef} aria-label={t.mainStage.ariaLabel}>
       {!isViewing ? (
         <div className="stage-empty">
           <div className="empty-icon" aria-hidden="true">
@@ -301,16 +303,19 @@ export function MainStage({
               <path d="M8 21h8M12 17v4" />
             </svg>
           </div>
-          <h2>No Stream Selected</h2>
+          <h2>{t.mainStage.noStreamSelected}</h2>
           <p>
-            Select a sharing user from the sidebar to watch, or click <strong>Share Screen</strong>{' '}
-            to broadcast.
+            {t.mainStage.emptyPrefix}
+            <strong>{t.mainStage.emptyAction}</strong>
+            {t.mainStage.emptySuffix}
           </p>
           {isSelfSharing && (
             <div className="broadcasting-pill">
               <span className="live-dot" aria-hidden="true" />
-              You are broadcasting ({hasLocalAudio ? 'video + audio' : 'video only'}) ·{' '}
-              {activeViewerCount} {activeViewerCount === 1 ? 'viewer' : 'viewers'} connected
+              {t.mainStage.broadcasting(
+                hasLocalAudio ? t.common.videoAndAudio : t.common.videoOnly,
+                activeViewerCount,
+              )}
             </div>
           )}
         </div>
@@ -318,13 +323,13 @@ export function MainStage({
         <div className="stage-player">
           <div className="stage-top-bar">
             <div className="watching-label">
-              <span className="live-badge">LIVE</span>
-              <span>Watching {broadcaster?.name}</span>
+              <span className="live-badge">{t.common.live}</span>
+              <span>{t.mainStage.watching(broadcaster?.name ?? '')}</span>
             </div>
 
             {autoplayMutedNotice && (
               <button type="button" className="btn btn-warning btn-sm" onClick={toggleMute}>
-                Audio muted by browser — Click to unmute
+                {t.mainStage.autoplayMuted}
               </button>
             )}
           </div>
@@ -339,7 +344,7 @@ export function MainStage({
           {!remoteStream && (
             <div className="stage-connecting-overlay">
               <div className="spinner" aria-hidden="true" />
-              <p>Establishing P2P connection to {broadcaster?.name}...</p>
+              <p>{t.mainStage.establishingConnection(broadcaster?.name ?? '')}</p>
             </div>
           )}
 
@@ -352,9 +357,9 @@ export function MainStage({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     onClick={toggleMute}
-                    aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
+                    aria-label={isMuted ? t.mainStage.unmuteAudio : t.mainStage.muteAudio}
                   >
-                    {isMuted || volume === 0 ? 'Muted' : 'Audio'}
+                    {isMuted || volume === 0 ? t.common.muted : t.common.audio}
                   </button>
 
                   <input
@@ -372,21 +377,21 @@ export function MainStage({
                         setAutoplayMutedNotice(false);
                       }
                     }}
-                    aria-label="Volume"
+                    aria-label={t.mainStage.volume}
                   />
                 </>
               ) : (
                 <span
                   className="no-audio-badge"
-                  title="No audio track is being transmitted by the broadcaster"
+                  title={t.mainStage.noAudioTooltip}
                 >
-                  No Audio
+                  {t.common.noAudio}
                 </span>
               )}
             </div>
 
             <div className="controls-center">
-              <div className="stats-badge" title="WebRTC live stream statistics">
+              <div className="stats-badge" title={t.mainStage.statsTooltip}>
                 <span
                   className={`conn-dot conn-${streamStats?.connectionState ?? 'connecting'}`}
                   aria-hidden="true"
@@ -397,13 +402,13 @@ export function MainStage({
                     {streamStats.bitrateKbps > 0 ? ` · ${formatBitrate(streamStats.bitrateKbps)}` : ''}
                     {effectiveHasAudio
                       ? streamStats.audioBitrateKbps > 0
-                        ? ` · Audio ${streamStats.audioBitrateKbps} kbps`
-                        : ' · Audio ON'
-                      : ' · No audio'}
+                        ? t.mainStage.audioBitrate(streamStats.audioBitrateKbps)
+                        : ` · ${t.common.audioOn}`
+                      : ` · ${t.common.noAudio}`}
                     {streamStats.rttMs !== null ? ` · ${streamStats.rttMs} ms` : ''}
                   </span>
                 ) : (
-                  <span>Connecting...</span>
+                  <span>{t.mainStage.connecting}</span>
                 )}
               </div>
             </div>
@@ -414,10 +419,10 @@ export function MainStage({
                 className="btn btn-secondary btn-sm"
                 onClick={() => void toggleFullscreen()}
               >
-                {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                {isFullscreen ? t.mainStage.exitFullscreen : t.mainStage.fullscreen}
               </button>
               <button type="button" className="btn btn-danger btn-sm" onClick={onStopWatching}>
-                Stop Watching
+                {t.mainStage.stopWatching}
               </button>
             </div>
           </div>

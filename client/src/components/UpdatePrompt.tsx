@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Update } from '@tauri-apps/plugin-updater';
+import { useI18n } from '../i18n/LanguageContext';
 import {
   dismissPendingUpdate,
   installAppUpdate,
@@ -17,6 +18,7 @@ export function UpdatePrompt({
   onDismiss,
   onInstallingChange,
 }: UpdatePromptProps) {
+  const { t } = useI18n();
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,7 +40,7 @@ export function UpdatePrompt({
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      setError(`Update failed: ${detail}`);
+      setError(t.update.failed(detail));
       setProgress(null);
       onInstallingChange?.(false);
     }
@@ -55,11 +57,11 @@ export function UpdatePrompt({
     notes && notes.length > 180 ? `${notes.slice(0, 179).trimEnd()}…` : notes;
 
   return (
-    <div className="update-banner" role="region" aria-label="Application update available">
+    <div className="update-banner" role="region" aria-label={t.update.regionLabel}>
       <div className="update-banner-header">
         <div>
-          <span className="update-title">Update available · v{update.version}</span>
-          <span className="update-current"> (current v{update.currentVersion})</span>
+          <span className="update-title">{t.update.available(update.version)}</span>
+          <span className="update-current">{t.update.current(update.currentVersion)}</span>
         </div>
       </div>
 
@@ -76,8 +78,8 @@ export function UpdatePrompt({
           <div className="update-progress-label">
             <span>
               {progress.phase === 'installing'
-                ? 'Installing update & restarting...'
-                : 'Downloading update...'}
+                ? t.update.installing
+                : t.update.downloading}
             </span>
             {progress.percent !== null && <span>{progress.percent}%</span>}
           </div>
@@ -95,14 +97,14 @@ export function UpdatePrompt({
             className="btn btn-primary btn-sm"
             onClick={() => void handleInstall()}
           >
-            Update &amp; Restart
+            {t.update.updateAndRestart}
           </button>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             onClick={handleLater}
           >
-            Later
+            {t.update.later}
           </button>
         </div>
       )}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
+import { useI18n } from '../i18n/LanguageContext';
 import {
   DESKTOP_WINDOWS_DOWNLOAD_PATH,
   fetchDesktopReleaseMetadata,
@@ -32,6 +33,7 @@ function DownloadIcon({ size }: { size: number }) {
 }
 
 export function DesktopDownloadButton({ variant }: DesktopDownloadButtonProps) {
+  const { t } = useI18n();
   const isDesktopApp = isTauri();
   const [release, setRelease] = useState<DesktopReleaseMetadata | null>(null);
 
@@ -55,8 +57,8 @@ export function DesktopDownloadButton({ variant }: DesktopDownloadButtonProps) {
   const href = release?.downloadUrl ?? DESKTOP_WINDOWS_DOWNLOAD_PATH;
   const versionLabel = release?.version ? `v${release.version}` : null;
   const title = versionLabel
-    ? `Download Ribbit Live ${versionLabel} for Windows (.exe)`
-    : 'Download Ribbit Live for Windows (.exe)';
+    ? t.download.titleWithVersion(versionLabel)
+    : t.download.titleDefault;
 
   // When a direct .exe redirect is available, avoid target="_blank" so the download starts
   // cleanly without flashing a blank tab (GitHub responds with Content-Disposition: attachment).
@@ -76,7 +78,7 @@ export function DesktopDownloadButton({ variant }: DesktopDownloadButtonProps) {
         aria-label={title}
       >
         <DownloadIcon size={14} />
-        <span>App</span>
+        <span>{t.common.app}</span>
       </a>
     );
   }
@@ -91,8 +93,8 @@ export function DesktopDownloadButton({ variant }: DesktopDownloadButtonProps) {
       aria-label={title}
     >
       <DownloadIcon size={16} />
-      <span className="desktop-download-label">Download Desktop</span>
-      <span className="desktop-download-tag">{versionLabel ?? 'Windows'}</span>
+      <span className="desktop-download-label">{t.download.label}</span>
+      <span className="desktop-download-tag">{versionLabel ?? t.download.windows}</span>
     </a>
   );
 }
