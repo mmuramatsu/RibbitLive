@@ -234,6 +234,7 @@ export class WebRTCManager {
   private nativeStatsFetchedIdle = false;
   private nativeStatsInFlight = false;
   private nativeStatsPendingForce = false;
+  private nativeSessionGen = 0;
 
   // Viewer state
   private watchingBroadcasterId: string | null = null;
@@ -342,9 +343,10 @@ export class WebRTCManager {
       return;
     }
     this.nativeStatsInFlight = true;
+    const gen = this.nativeSessionGen;
     try {
       const stats = await getNativeBroadcastStats();
-      if (!this.nativeActive) return;
+      if (!this.nativeActive || this.nativeSessionGen !== gen) return;
       // Only latch idle stats once the first WGC frame has reported real capture dimensions,
       // otherwise the sidebar stays stuck at 0x0 ("Capturing · Standby") until a viewer joins.
       this.nativeStatsFetchedIdle =
@@ -353,16 +355,19 @@ export class WebRTCManager {
     } catch {
       // Ignore transient stats polling errors while stopping
     } finally {
-      this.nativeStatsInFlight = false;
-      if (this.nativeStatsPendingForce && this.nativeActive) {
-        this.nativeStatsPendingForce = false;
-        void this.pollNativeBroadcastStats(true);
+      if (this.nativeSessionGen === gen) {
+        this.nativeStatsInFlight = false;
+        if (this.nativeStatsPendingForce && this.nativeActive) {
+          this.nativeStatsPendingForce = false;
+          void this.pollNativeBroadcastStats(true);
+        }
       }
     }
   }
 
   private startNativeStatsPolling(): void {
     this.stopNativeStatsPolling();
+    this.nativeSessionGen += 1;
     this.nativeStatsFetchedIdle = false;
 
     const scheduleTimer = () => {
@@ -400,6 +405,7 @@ export class WebRTCManager {
   }
 
   private stopNativeStatsPolling(): void {
+    this.nativeSessionGen += 1;
     if (this.nativeStatsTimer !== null) {
       window.clearInterval(this.nativeStatsTimer);
       this.nativeStatsTimer = null;
@@ -409,6 +415,7 @@ export class WebRTCManager {
       this.nativeStatsVisibilityHandler = null;
     }
     this.nativeStatsFetchedIdle = false;
+    this.nativeStatsInFlight = false;
     this.nativeStatsPendingForce = false;
     this.callbacks.onBroadcastStatsChange?.(null);
   }

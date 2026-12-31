@@ -440,10 +440,14 @@ export function parseServerMessage(raw: string): ServerToClientMessage | null {
   }
 
   if (type === 'viewer-constraints') {
+    const isValidOptionalDim = (val: unknown): boolean =>
+      val === undefined || (typeof val === 'number' && Number.isFinite(val) && val > 0);
     if (
       typeof payload.targetBroadcasterId !== 'string' ||
       typeof payload.viewerId !== 'string' ||
-      typeof payload.visible !== 'boolean'
+      typeof payload.visible !== 'boolean' ||
+      !isValidOptionalDim(payload.maxWidth) ||
+      !isValidOptionalDim(payload.maxHeight)
     ) {
       return null;
     }

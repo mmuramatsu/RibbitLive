@@ -429,7 +429,10 @@ impl StagingPipeline {
             && self.width == width
             && self.height == height
             && self.format == format
-            && self.context.is_some()
+            && self
+                .context
+                .as_ref()
+                .is_some_and(|c| c.as_raw() == context.as_raw())
         {
             return Ok(());
         }
@@ -729,11 +732,13 @@ struct HwGpuState {
     cached_bgra: Option<CachedVramFrame>,
     full_encoder: HwVideoTierEncoder,
     light_encoder: HwVideoTierEncoder,
+    multithread_checked: bool,
     multithread_enabled: bool,
 }
 
 // Safety: All D3D11 / Media Foundation objects inside `HwGpuState` are accessed strictly under
-// `HwCaptureCoordinator::gpu` mutex protection with `ID3D11Multithread` enabled on the context.
+// `HwCaptureCoordinator::gpu` mutex protection, and cross-thread access from the keepalive thread
+// is only permitted once `ID3D11Multithread::SetMultithreadProtected(true)` is confirmed active.
 unsafe impl Send for HwGpuState {}
 
 impl Default for HwGpuState {
@@ -742,6 +747,7 @@ impl Default for HwGpuState {
             cached_bgra: None,
             full_encoder: HwVideoTierEncoder::default(),
             light_encoder: HwVideoTierEncoder::default(),
+            multithread_checked: false,
             multithread_enabled: false,
         }
     }
@@ -752,22 +758,24 @@ impl HwGpuState {
         self.full_encoder.clear();
         self.light_encoder.clear();
         self.cached_bgra = None;
+        self.multithread_checked = false;
         self.multithread_enabled = false;
     }
 
     fn ensure_multithread(&mut self, device: &ID3D11Device, context: &ID3D11DeviceContext) {
-        if self.multithread_enabled {
+        if self.multithread_checked {
             return;
         }
-        if let Ok(mt) = context
+        let mt = context
             .cast::<ID3D11Multithread>()
-            .or_else(|_| device.cast::<ID3D11Multithread>())
-        {
+            .or_else(|_| device.cast::<ID3D11Multithread>());
+        if let Ok(mt) = mt {
             unsafe {
                 let _ = mt.SetMultithreadProtected(true);
+                self.multithread_enabled = mt.GetMultithreadProtected().as_bool();
             }
         }
-        self.multithread_enabled = true;
+        self.multithread_checked = true;
     }
 
     /// Copies the latest WGC BGRA8 texture into a 1-slot VRAM-resident texture (~0.03 ms GPU,
@@ -864,6 +872,7 @@ pub(crate) struct HwCaptureCoordinator {
     pub(crate) light_force_keyframe: AtomicBool,
     full_encoder_open: AtomicBool,
     light_encoder_open: AtomicBool,
+    light_disabled: AtomicBool,
     full_last_encoded_ms: AtomicU64,
     light_last_encoded_ms: AtomicU64,
     pub(crate) keepalive_signal: Arc<KeepaliveSignal>,
@@ -891,6 +900,7 @@ impl HwCaptureCoordinator {
             light_force_keyframe: AtomicBool::new(false),
             full_encoder_open: AtomicBool::new(false),
             light_encoder_open: AtomicBool::new(false),
+            light_disabled: AtomicBool::new(false),
             full_last_encoded_ms: AtomicU64::new(0),
             light_last_encoded_ms: AtomicU64::new(0),
             keepalive_signal,
@@ -899,9 +909,14 @@ impl HwCaptureCoordinator {
         })
     }
 
+    pub(crate) fn is_light_disabled(&self) -> bool {
+        self.light_disabled.load(Ordering::Acquire)
+    }
+
     pub(crate) fn clear(&self) {
         self.full_encoder_open.store(false, Ordering::SeqCst);
         self.light_encoder_open.store(false, Ordering::SeqCst);
+        self.light_disabled.store(false, Ordering::Release);
         self.full_last_encoded_ms.store(0, Ordering::Relaxed);
         self.light_last_encoded_ms.store(0, Ordering::Relaxed);
         if let Ok(mut gpu) = self.gpu.lock() {
@@ -966,6 +981,7 @@ impl HwCaptureCoordinator {
                 || self.full_source.take_keyframe_request()
                 || self.full_last_encoded_ms.load(Ordering::Relaxed) == 0);
         let light_kf = light_v > 0
+            && !self.is_light_disabled()
             && (self.light_force_keyframe.load(Ordering::Acquire)
                 || self.light_source.take_keyframe_request()
                 || self.light_last_encoded_ms.load(Ordering::Relaxed) == 0);
@@ -982,6 +998,18 @@ impl HwCaptureCoordinator {
         let Ok(mut gpu) = self.gpu.lock() else {
             return;
         };
+
+        // Never touch D3D11/MF objects cross-thread if ID3D11Multithread is not confirmed enabled;
+        // preserve keyframe requests so the WGC capture thread handles them instead.
+        if !gpu.multithread_enabled {
+            if full_kf {
+                self.full_force_keyframe.store(true, Ordering::Release);
+            }
+            if light_kf {
+                self.light_force_keyframe.store(true, Ordering::Release);
+            }
+            return;
+        }
 
         if full_teardown {
             gpu.full_encoder.clear();
@@ -1007,7 +1035,7 @@ impl HwCaptureCoordinator {
                 .clamp(500, 25_000)
                 * 1000;
             let ts_us = metrics.elapsed_us();
-            let units_res = if let Some(ref cached) = gpu.cached_bgra {
+            let outcome_res = if let Some(ref cached) = gpu.cached_bgra {
                 let (full_w, full_h) =
                     compute_scaled_dimensions(cached.width, cached.height, max_w, max_h);
                 let device = cached.device.clone();
@@ -1022,20 +1050,34 @@ impl HwCaptureCoordinator {
             } else if gpu.full_encoder.is_initialized() {
                 gpu.full_encoder.encode_cached_keyframe(ts_us, full_bps)
             } else {
-                Ok(Vec::new())
+                Ok(super::hw_encoder::EncodeOutcome {
+                    units: Vec::new(),
+                    submitted: false,
+                })
             };
-            if let Ok(units) = units_res {
-                if gpu.full_encoder.is_initialized() {
-                    self.full_encoder_open.store(true, Ordering::Release);
-                }
-                if push_encoded_units(&self.full_source, &units) > 0 {
-                    let now_ms = metrics.elapsed_ms().max(1);
-                    self.full_last_encoded_ms.store(now_ms, Ordering::Relaxed);
-                    metrics.last_frame_epoch_ms.store(now_ms, Ordering::Relaxed);
-                    if let Some(u) = units.last() {
-                        metrics.last_width.store(u.width, Ordering::Relaxed);
-                        metrics.last_height.store(u.height, Ordering::Relaxed);
+            match outcome_res {
+                Ok(outcome) => {
+                    if gpu.full_encoder.is_initialized() {
+                        self.full_encoder_open.store(true, Ordering::Release);
                     }
+                    if push_encoded_units(&self.full_source, &outcome.units) > 0 {
+                        let now_ms = metrics.elapsed_ms().max(1);
+                        self.full_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                        metrics.last_frame_epoch_ms.store(now_ms, Ordering::Relaxed);
+                        if let Some(u) = outcome.units.last() {
+                            metrics.last_width.store(u.width, Ordering::Relaxed);
+                            metrics.last_height.store(u.height, Ordering::Relaxed);
+                        }
+                    }
+                    if !outcome.submitted {
+                        self.full_force_keyframe.store(true, Ordering::Release);
+                    }
+                }
+                Err(_) => {
+                    gpu.full_encoder.clear();
+                    self.full_encoder_open.store(false, Ordering::Release);
+                    self.full_last_encoded_ms.store(0, Ordering::Relaxed);
+                    self.full_force_keyframe.store(true, Ordering::Release);
                 }
             }
         }
@@ -1048,7 +1090,7 @@ impl HwCaptureCoordinator {
                 .clamp(500, 5_000)
                 * 1000;
             let ts_us = metrics.elapsed_us();
-            let units_res = if let Some(ref cached) = gpu.cached_bgra {
+            let outcome_res = if let Some(ref cached) = gpu.cached_bgra {
                 let (full_w, full_h) =
                     compute_scaled_dimensions(cached.width, cached.height, max_w, max_h);
                 let (light_w, light_h) = compute_light_tier_dimensions(full_w, full_h);
@@ -1064,15 +1106,29 @@ impl HwCaptureCoordinator {
             } else if gpu.light_encoder.is_initialized() {
                 gpu.light_encoder.encode_cached_keyframe(ts_us, light_bps)
             } else {
-                Ok(Vec::new())
+                Ok(super::hw_encoder::EncodeOutcome {
+                    units: Vec::new(),
+                    submitted: false,
+                })
             };
-            if let Ok(units) = units_res {
-                if gpu.light_encoder.is_initialized() {
-                    self.light_encoder_open.store(true, Ordering::Release);
+            match outcome_res {
+                Ok(outcome) => {
+                    if gpu.light_encoder.is_initialized() {
+                        self.light_encoder_open.store(true, Ordering::Release);
+                    }
+                    if push_encoded_units(&self.light_source, &outcome.units) > 0 {
+                        let now_ms = metrics.elapsed_ms().max(1);
+                        self.light_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                    }
+                    if !outcome.submitted {
+                        self.light_force_keyframe.store(true, Ordering::Release);
+                    }
                 }
-                if push_encoded_units(&self.light_source, &units) > 0 {
-                    let now_ms = metrics.elapsed_ms().max(1);
-                    self.light_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                Err(_) => {
+                    gpu.light_encoder.clear();
+                    self.light_encoder_open.store(false, Ordering::Release);
+                    self.light_last_encoded_ms.store(0, Ordering::Relaxed);
+                    self.light_force_keyframe.store(true, Ordering::Release);
                 }
             }
         }
@@ -1118,6 +1174,7 @@ struct RibbitFrameHandler {
     last_idle_refresh: Option<Instant>,
     primed_source: bool,
     consecutive_errors: u32,
+    light_consecutive_errors: u32,
 }
 
 impl GraphicsCaptureApiHandler for RibbitFrameHandler {
@@ -1136,6 +1193,7 @@ impl GraphicsCaptureApiHandler for RibbitFrameHandler {
             last_idle_refresh: None,
             primed_source: false,
             consecutive_errors: 0,
+            light_consecutive_errors: 0,
         })
     }
 
@@ -1260,6 +1318,7 @@ impl RibbitFrameHandler {
                     .last_sent
                     .is_none_or(|prev| now.duration_since(prev) >= full_min_interval));
         let encode_light = light_viewers > 0
+            && !hw.is_light_disabled()
             && (light_kf_pending
                 || self
                     .last_light_sent
@@ -1272,10 +1331,10 @@ impl RibbitFrameHandler {
         let now_ms = self.metrics.elapsed_ms().max(1);
         let t_enc_start = Instant::now();
 
-        let encode_res: Result<usize, String> = (|| {
-            let Ok(mut gpu) = hw.gpu.lock() else {
-                return Ok(0);
-            };
+        let mut pushed_total = 0usize;
+        let mut full_failed = false;
+
+        if let Ok(mut gpu) = hw.gpu.lock() {
             let ts_us = self.metrics.elapsed_us();
             gpu.ensure_multithread(frame.device(), frame.device_context());
 
@@ -1284,7 +1343,9 @@ impl RibbitFrameHandler {
                 gpu.full_encoder.clear();
                 hw.full_last_encoded_ms.store(0, Ordering::Relaxed);
             }
-            if light_viewers == 0 && hw.light_encoder_open.swap(false, Ordering::Release) {
+            if (light_viewers == 0 || hw.is_light_disabled())
+                && hw.light_encoder_open.swap(false, Ordering::Release)
+            {
                 gpu.light_encoder.clear();
                 hw.light_last_encoded_ms.store(0, Ordering::Relaxed);
             }
@@ -1299,17 +1360,15 @@ impl RibbitFrameHandler {
                 frame.desc().Format,
             );
 
-            let mut pushed_total = 0usize;
-
             if encode_full {
-                let force_kf =
-                    full_kf_pending || hw.full_force_keyframe.swap(false, Ordering::AcqRel);
+                let took_flag = hw.full_force_keyframe.swap(false, Ordering::AcqRel);
+                let force_kf = full_kf_pending || took_flag;
                 let full_bps = hw
                     .full_bitrate_kbps
                     .load(Ordering::Relaxed)
                     .clamp(500, 25_000)
                     * 1000;
-                let units = gpu.full_encoder.encode_bgra_texture(
+                match gpu.full_encoder.encode_bgra_texture(
                     frame.device(),
                     frame.device_context(),
                     frame.as_raw_texture(),
@@ -1321,26 +1380,44 @@ impl RibbitFrameHandler {
                     full_bps,
                     ts_us,
                     force_kf,
-                )?;
-                hw.full_encoder_open.store(true, Ordering::Release);
-                self.last_sent = Some(now);
-                let pushed = push_encoded_units(&hw.full_source, &units);
-                if pushed > 0 {
-                    hw.full_last_encoded_ms.store(now_ms, Ordering::Relaxed);
-                    pushed_total += pushed;
+                ) {
+                    Ok(outcome) => {
+                        self.consecutive_errors = 0;
+                        hw.full_encoder_open.store(true, Ordering::Release);
+                        if outcome.submitted {
+                            self.last_sent = Some(now);
+                        } else if force_kf {
+                            hw.full_force_keyframe.store(true, Ordering::Release);
+                        }
+                        let pushed = push_encoded_units(&hw.full_source, &outcome.units);
+                        if pushed > 0 {
+                            hw.full_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                            pushed_total += pushed;
+                        }
+                    }
+                    Err(_) => {
+                        full_failed = true;
+                        gpu.full_encoder.clear();
+                        gpu.cached_bgra = None;
+                        hw.full_encoder_open.store(false, Ordering::Release);
+                        hw.full_last_encoded_ms.store(0, Ordering::Relaxed);
+                        if force_kf {
+                            hw.full_force_keyframe.store(true, Ordering::Release);
+                        }
+                    }
                 }
             }
 
             if encode_light {
-                let force_kf =
-                    light_kf_pending || hw.light_force_keyframe.swap(false, Ordering::AcqRel);
+                let took_flag = hw.light_force_keyframe.swap(false, Ordering::AcqRel);
+                let force_kf = light_kf_pending || took_flag;
                 let (light_w, light_h) = compute_light_tier_dimensions(full_w, full_h);
                 let light_bps = hw
                     .light_bitrate_kbps
                     .load(Ordering::Relaxed)
                     .clamp(500, 5_000)
                     * 1000;
-                let units = gpu.light_encoder.encode_bgra_texture(
+                match gpu.light_encoder.encode_bgra_texture(
                     frame.device(),
                     frame.device_context(),
                     frame.as_raw_texture(),
@@ -1352,44 +1429,57 @@ impl RibbitFrameHandler {
                     light_bps,
                     ts_us,
                     force_kf,
-                )?;
-                hw.light_encoder_open.store(true, Ordering::Release);
-                self.last_light_sent = Some(now);
-                let pushed = push_encoded_units(&hw.light_source, &units);
-                if pushed > 0 {
-                    hw.light_last_encoded_ms.store(now_ms, Ordering::Relaxed);
-                    pushed_total += pushed;
-                }
-            }
-
-            Ok(pushed_total)
-        })();
-
-        match encode_res {
-            Ok(pushed) => {
-                self.consecutive_errors = 0;
-                if pushed > 0 {
-                    let t_enc = t_enc_start.elapsed();
-                    self.metrics.last_width.store(full_w, Ordering::Relaxed);
-                    self.metrics.last_height.store(full_h, Ordering::Relaxed);
-                    self.metrics
-                        .last_frame_epoch_ms
-                        .store(now_ms, Ordering::Relaxed);
-                    self.metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
-                    self.metrics
-                        .yuv_total_us
-                        .fetch_add(t_enc.as_micros() as u64, Ordering::Relaxed);
-                }
-            }
-            Err(_) => {
-                // Transient GPU/TDR/UAC errors: clear encoders so the next frame re-initializes.
-                hw.clear();
-                self.consecutive_errors += 1;
-                if self.consecutive_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
-                    capture_control.stop();
-                    if !self.intentional_stop.swap(true, Ordering::SeqCst) {
-                        (self.on_closed)();
+                ) {
+                    Ok(outcome) => {
+                        self.light_consecutive_errors = 0;
+                        hw.light_encoder_open.store(true, Ordering::Release);
+                        if outcome.submitted {
+                            self.last_light_sent = Some(now);
+                        } else if force_kf {
+                            hw.light_force_keyframe.store(true, Ordering::Release);
+                        }
+                        let pushed = push_encoded_units(&hw.light_source, &outcome.units);
+                        if pushed > 0 {
+                            hw.light_last_encoded_ms.store(now_ms, Ordering::Relaxed);
+                            pushed_total += pushed;
+                        }
                     }
+                    Err(_) => {
+                        // Isolate Light-tier failures (e.g., GPU HW session limit) so Full stays healthy.
+                        gpu.light_encoder.clear();
+                        hw.light_encoder_open.store(false, Ordering::Release);
+                        hw.light_last_encoded_ms.store(0, Ordering::Relaxed);
+                        self.light_consecutive_errors += 1;
+                        if self.light_consecutive_errors >= 3 {
+                            hw.light_disabled.store(true, Ordering::Release);
+                            hw.keepalive_signal.notify();
+                        } else if force_kf {
+                            hw.light_force_keyframe.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
+
+        if pushed_total > 0 {
+            let t_enc = t_enc_start.elapsed();
+            self.metrics.last_width.store(full_w, Ordering::Relaxed);
+            self.metrics.last_height.store(full_h, Ordering::Relaxed);
+            self.metrics
+                .last_frame_epoch_ms
+                .store(now_ms, Ordering::Relaxed);
+            self.metrics.frames_captured.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .yuv_total_us
+                .fetch_add(t_enc.as_micros() as u64, Ordering::Relaxed);
+        }
+
+        if full_failed {
+            self.consecutive_errors += 1;
+            if self.consecutive_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
+                capture_control.stop();
+                if !self.intentional_stop.swap(true, Ordering::SeqCst) {
+                    (self.on_closed)();
                 }
             }
         }
@@ -1573,12 +1663,12 @@ impl RibbitFrameHandler {
                 return Ok(());
             }
             Err(_) => {
-                // Transient D3D11 readback errors can happen during UAC prompts, display mode
-                // switches, or fullscreen transitions. Skip until recovered, or abort after limit.
+                // Transient D3D11 readback errors (TDR, UAC prompts, display mode switches):
+                // drop the staging ring immediately so the next frame recreates it cleanly.
+                staging.clear();
                 self.consecutive_errors += 1;
                 if self.consecutive_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
                     capture_control.stop();
-                    staging.clear();
                     if !self.intentional_stop.swap(true, Ordering::SeqCst) {
                         (self.on_closed)();
                     }

@@ -370,7 +370,7 @@ fn resolve_preferred_video_mime(
     }
 }
 
-fn should_attempt_hw_single_encode(requested_codec: Option<&str>) -> bool {
+pub(crate) fn should_attempt_hw_single_encode(requested_codec: Option<&str>) -> bool {
     match requested_codec
         .map(|s| s.trim().to_ascii_lowercase())
         .as_deref()
@@ -432,6 +432,20 @@ fn select_preferred_video_codecs_for_mode(
 
     if primary.is_empty() {
         rest
+    } else if hw_preencoded_h264 {
+        // In PreEncoded H.264 mode, never advertise VP8/VP9/AV1 fallback codecs that the
+        // passthrough encoder cannot produce; keep only transport companions (RTX/FEC/RED).
+        for codec in rest {
+            let mime = codec.mime_type.as_str();
+            if mime.eq_ignore_ascii_case("video/rtx")
+                || mime.eq_ignore_ascii_case("video/red")
+                || mime.eq_ignore_ascii_case("video/ulpfec")
+                || mime.eq_ignore_ascii_case("video/flexfec-03")
+            {
+                primary.push(codec);
+            }
+        }
+        primary
     } else {
         primary.extend(rest);
         primary
@@ -596,8 +610,9 @@ pub(crate) fn evaluate_bwe_tier_step(
                 *high_bwe_streak = 0;
                 return BweTierAction::Keep;
             }
-            let promote_threshold =
-                (light_target_kbps.saturating_mul(110) / 100).max(light_cap_kbps * 90 / 100);
+            let promote_threshold = (full_bitrate_kbps.saturating_mul(70) / 100)
+                .max(light_target_kbps.saturating_mul(110) / 100)
+                .max(light_cap_kbps * 90 / 100);
             let healthy = quality_limitation == "none"
                 && target_bitrate_kbps >= promote_threshold
                 && since_last_switch >= Duration::from_secs(promote_cooldown_secs);
@@ -867,6 +882,12 @@ impl NativeBroadcaster {
         self.session.is_some()
     }
 
+    pub(crate) fn is_hw_single_encode(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.video_pipeline.is_hw_encoded())
+    }
+
     pub fn start_broadcast(
         &mut self,
         opts: NativeStartOptions,
@@ -1076,7 +1097,13 @@ impl NativeBroadcaster {
                         let gen_before = ka_signal.generation();
                         ka_hw.service_keepalive(&ka_limits, &ka_metrics);
                         let wait = if ka_viewers.load(Ordering::Relaxed) > 0 {
-                            Duration::from_millis(100)
+                            let now_ms = ka_metrics.elapsed_ms();
+                            let last_ms = ka_metrics.last_frame_epoch_ms.load(Ordering::Relaxed);
+                            if last_ms > 0 && now_ms.saturating_sub(last_ms) < 500 {
+                                Duration::from_millis(250)
+                            } else {
+                                Duration::from_millis(100)
+                            }
                         } else {
                             Duration::from_millis(500)
                         };
@@ -1330,15 +1357,20 @@ impl NativeBroadcaster {
         let max_fps = session.limits.max_fps.load(Ordering::Relaxed);
         let bitrate_changed = session.bitrate_kbps != prev_bitrate;
         let is_hw = session.video_pipeline.is_hw_encoded();
+        let light_disabled = matches!(
+            &session.video_pipeline,
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } if coordinator.is_light_disabled()
+        );
         for slot in session.viewers.values_mut() {
             let scale = if is_hw {
-                let next_tier = if slot.bwe_demoted
-                    || should_use_light_for_viewport(
-                        out_w,
-                        out_h,
-                        slot.requested_max_width,
-                        slot.requested_max_height,
-                    ) {
+                let next_tier = if !light_disabled
+                    && (slot.bwe_demoted
+                        || should_use_light_for_viewport(
+                            out_w,
+                            out_h,
+                            slot.requested_max_width,
+                            slot.requested_max_height,
+                        )) {
                     HwVideoTier::Light
                 } else {
                     HwVideoTier::Full
@@ -1438,15 +1470,20 @@ impl NativeBroadcaster {
                 .store(cur_light.min(light_cap).max(600), Ordering::Relaxed);
         }
 
+        let light_disabled = matches!(
+            &session.video_pipeline,
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } if coordinator.is_light_disabled()
+        );
         for slot in session.viewers.values_mut() {
             let scale = if is_hw {
-                let next_tier = if slot.bwe_demoted
-                    || should_use_light_for_viewport(
-                        cap_w,
-                        cap_h,
-                        slot.requested_max_width,
-                        slot.requested_max_height,
-                    ) {
+                let next_tier = if !light_disabled
+                    && (slot.bwe_demoted
+                        || should_use_light_for_viewport(
+                            cap_w,
+                            cap_h,
+                            slot.requested_max_width,
+                            slot.requested_max_height,
+                        )) {
                     HwVideoTier::Light
                 } else {
                     HwVideoTier::Full
@@ -1503,6 +1540,10 @@ impl NativeBroadcaster {
         let bitrate_kbps = session.bitrate_kbps;
         let content_hint = session.content_hint.clone();
         let is_hw = session.video_pipeline.is_hw_encoded();
+        let light_disabled = matches!(
+            &session.video_pipeline,
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } if coordinator.is_light_disabled()
+        );
 
         let Some(slot) = session.viewers.get_mut(viewer_id) else {
             return Ok(());
@@ -1518,13 +1559,14 @@ impl NativeBroadcaster {
         }
 
         let scale = if is_hw {
-            let desired_tier = if slot.bwe_demoted
-                || should_use_light_for_viewport(
-                    cap_w,
-                    cap_h,
-                    slot.requested_max_width,
-                    slot.requested_max_height,
-                ) {
+            let desired_tier = if !light_disabled
+                && (slot.bwe_demoted
+                    || should_use_light_for_viewport(
+                        cap_w,
+                        cap_h,
+                        slot.requested_max_width,
+                        slot.requested_max_height,
+                    )) {
                 HwVideoTier::Light
             } else {
                 HwVideoTier::Full
@@ -1909,64 +1951,82 @@ impl NativeBroadcaster {
         Some((header, targets))
     }
 
-    /// Phase 3 of lock-free stats collection: updates per-viewer byte deltas and assembles
-    /// `NativeBroadcastStats` after parallel `get_stats()` calls complete.
-    pub(crate) fn finalize_stats(
-        &mut self,
-        header: StatsHeader,
-        mut raw_viewers: Vec<RawViewerStats>,
-    ) -> NativeBroadcastStats {
-        let Some(session) = self.session.as_mut() else {
-            return NativeBroadcastStats::inactive();
-        };
-        if session.session_id != header.session_id {
-            return NativeBroadcastStats::inactive();
+    /// Snapshots visible viewer `PeerConnection` handles for the independent BWE routing task.
+    /// Returns `None` when not in HW single-encode mode or when no video viewers are visible.
+    pub(crate) fn prepare_bwe_targets(&self) -> Option<(u64, Vec<(String, PeerConnection)>)> {
+        let session = self.session.as_ref()?;
+        if !session.video_pipeline.is_hw_encoded() {
+            return None;
         }
+        if session.active_video_viewers_atomic.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let targets = session
+            .viewers
+            .iter()
+            .filter(|(_, slot)| slot.visible)
+            .map(|(viewer_id, slot)| (viewer_id.clone(), slot.pc.clone()))
+            .collect();
+        Some((session.session_id, targets))
+    }
 
-        raw_viewers.sort_by(|a, b| a.viewer_id.cmp(&b.viewer_id));
+    /// Runs automatic Full <-> Light BWE tier routing and Light bitrate adaptation independently
+    /// of UI stats polling so routing stays active even when the broadcaster window is minimized.
+    pub(crate) fn apply_bwe_routing(
+        &mut self,
+        session_id: u64,
+        raw_viewers: &[RawViewerStats],
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if session.session_id != session_id {
+            return;
+        }
+        let (light_disabled, cur_light_kbps) = match &session.video_pipeline {
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => (
+                coordinator.is_light_disabled(),
+                coordinator.light_bitrate_kbps.load(Ordering::Relaxed),
+            ),
+            BroadcastVideoPipeline::Raw { .. } => return,
+        };
 
         let (cap_w, cap_h) = current_capture_output_dims(session);
         let full_bitrate_kbps = session.bitrate_kbps;
         let light_cap_kbps = compute_light_tier_cap_kbps(full_bitrate_kbps);
-        let (hw_single_encode, hw_badge, cur_light_kbps) = match &session.video_pipeline {
-            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => (
-                true,
-                coordinator.encoder_badge.clone(),
-                coordinator.light_bitrate_kbps.load(Ordering::Relaxed),
-            ),
-            BroadcastVideoPipeline::Raw { .. } => (false, String::new(), 0),
-        };
+        let healthy_full_threshold = full_bitrate_kbps.saturating_mul(70) / 100;
 
-        let mut viewers_stats = Vec::with_capacity(raw_viewers.len());
-        let mut total_bitrate_kbps = 0u32;
-        let mut primary_encoder = if hw_single_encode {
-            hw_badge.clone()
-        } else {
-            String::new()
-        };
-        let mut primary_hw = hw_single_encode;
         let mut any_tier_switched = false;
         let mut min_light_target_kbps: Option<u32> = None;
 
-        for raw in raw_viewers {
-            let Some(slot) = session.viewers.get_mut(&raw.viewer_id) else {
-                continue;
-            };
+        if light_disabled {
+            for slot in session.viewers.values_mut() {
+                if slot.tier == HwVideoTier::Light {
+                    slot.bwe_demoted = false;
+                    if switch_viewer_hw_tier(&session.video_pipeline, slot, HwVideoTier::Full) {
+                        any_tier_switched = true;
+                    }
+                }
+            }
+        } else {
+            for raw in raw_viewers {
+                let Some(slot) = session.viewers.get_mut(&raw.viewer_id) else {
+                    continue;
+                };
+                if !slot.visible || raw.state != "connected" {
+                    continue;
+                }
 
-            let bitrate_kbps = if let Some(bytes_sent) = raw.bytes_sent {
-                compute_viewer_bitrate_delta(
-                    bytes_sent,
-                    raw.sampled_at,
-                    &mut slot.last_bytes_sent,
-                    &mut slot.last_stats_at,
-                )
-            } else {
-                0
-            };
+                // Decay backoff cooldown once a viewer stays healthy on Full for >= 60 s.
+                if slot.tier == HwVideoTier::Full
+                    && slot.promote_cooldown_secs > 6
+                    && raw.quality_limitation == "none"
+                    && raw.target_bitrate_kbps >= healthy_full_threshold
+                    && slot.last_tier_switch_at.elapsed() >= Duration::from_secs(60)
+                {
+                    slot.promote_cooldown_secs = 6;
+                }
 
-            // Phase 2 automatic BWE tier routing in HW single-encode mode:
-            // move congested viewers to the lazy Light GPU tier without impacting Full-tier viewers.
-            if hw_single_encode && slot.visible && raw.state == "connected" {
                 let viewport_wants_light = should_use_light_for_viewport(
                     cap_w,
                     cap_h,
@@ -2020,6 +2080,71 @@ impl NativeBroadcaster {
                     });
                 }
             }
+        }
+
+        if any_tier_switched {
+            sync_active_video_viewers(session);
+        }
+        if let BroadcastVideoPipeline::HwEncoded { coordinator, .. } = &session.video_pipeline {
+            let next_light_kbps = min_light_target_kbps
+                .map(|min_t| min_t.clamp(600, light_cap_kbps))
+                .unwrap_or(light_cap_kbps);
+            coordinator
+                .light_bitrate_kbps
+                .store(next_light_kbps, Ordering::Relaxed);
+        }
+    }
+
+    /// Phase 3 of lock-free stats collection: updates per-viewer byte deltas and assembles
+    /// `NativeBroadcastStats` after parallel `get_stats()` calls complete (purely read-only
+    /// with respect to HW tier routing, which runs on its own background task).
+    pub(crate) fn finalize_stats(
+        &mut self,
+        header: StatsHeader,
+        mut raw_viewers: Vec<RawViewerStats>,
+    ) -> NativeBroadcastStats {
+        let Some(session) = self.session.as_mut() else {
+            return NativeBroadcastStats::inactive();
+        };
+        if session.session_id != header.session_id {
+            return NativeBroadcastStats::inactive();
+        }
+
+        raw_viewers.sort_by(|a, b| a.viewer_id.cmp(&b.viewer_id));
+
+        let (hw_single_encode, hw_badge, active_hw_tiers) = match &session.video_pipeline {
+            BroadcastVideoPipeline::HwEncoded { coordinator, .. } => (
+                true,
+                coordinator.encoder_badge.clone(),
+                coordinator.active_tier_count(),
+            ),
+            BroadcastVideoPipeline::Raw { .. } => (false, String::new(), 0),
+        };
+
+        let mut viewers_stats = Vec::with_capacity(raw_viewers.len());
+        let mut total_bitrate_kbps = 0u32;
+        let mut primary_encoder = if hw_single_encode {
+            hw_badge.clone()
+        } else {
+            String::new()
+        };
+        let mut primary_hw = hw_single_encode;
+
+        for raw in raw_viewers {
+            let Some(slot) = session.viewers.get_mut(&raw.viewer_id) else {
+                continue;
+            };
+
+            let bitrate_kbps = if let Some(bytes_sent) = raw.bytes_sent {
+                compute_viewer_bitrate_delta(
+                    bytes_sent,
+                    raw.sampled_at,
+                    &mut slot.last_bytes_sent,
+                    &mut slot.last_stats_at,
+                )
+            } else {
+                0
+            };
 
             let viewer_encoder_impl = if hw_single_encode {
                 hw_badge.clone()
@@ -2061,23 +2186,6 @@ impl NativeBroadcaster {
                 tier: viewer_tier,
             });
         }
-
-        if any_tier_switched {
-            sync_active_video_viewers(session);
-        }
-        let active_hw_tiers = if let BroadcastVideoPipeline::HwEncoded { coordinator, .. } =
-            &session.video_pipeline
-        {
-            let next_light_kbps = min_light_target_kbps
-                .map(|min_t| min_t.clamp(600, light_cap_kbps))
-                .unwrap_or(light_cap_kbps);
-            coordinator
-                .light_bitrate_kbps
-                .store(next_light_kbps, Ordering::Relaxed);
-            coordinator.active_tier_count()
-        } else {
-            0
-        };
 
         NativeBroadcastStats {
             is_active: true,
@@ -2621,7 +2729,28 @@ mod tests {
             BweTierAction::Keep
         );
 
-        // After cooldown elapses, requires 3 consecutive healthy ticks to promote back to Full.
+        // After cooldown elapses, mid-bandwidth (2500-3200 kbps < 70% of 6000) must stay on Light
+        // so viewers never oscillate between Light and Full.
+        assert_eq!(
+            evaluate_bwe_tier_step(
+                HwVideoTier::Light,
+                true,
+                false,
+                "none",
+                3200,
+                6000,
+                2000,
+                2000,
+                Duration::from_secs(15),
+                12,
+                &mut low_streak,
+                &mut high_streak,
+            ),
+            BweTierAction::Keep
+        );
+        assert_eq!(high_streak, 0);
+
+        // Above 70% of Full bitrate (4200 kbps), requires 3 consecutive healthy ticks to promote.
         for expected_streak in 1..=2 {
             assert_eq!(
                 evaluate_bwe_tier_step(
@@ -2629,7 +2758,7 @@ mod tests {
                     true,
                     false,
                     "none",
-                    2500,
+                    4200,
                     6000,
                     2000,
                     2000,
@@ -2648,7 +2777,7 @@ mod tests {
                 true,
                 false,
                 "none",
-                2500,
+                4200,
                 6000,
                 2000,
                 2000,

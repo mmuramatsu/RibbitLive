@@ -13,9 +13,9 @@ use std::mem::ManuallyDrop;
 use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{IUnknown, Interface, GUID};
+use windows::core::{IUnknown, Interface, GUID, PCWSTR};
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -38,7 +38,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, ICodecAPI, IMFActivate,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_ConstrainedBase,
+    ICodecAPI, IMFActivate,
     IMFMediaEventGenerator, IMFMediaType, IMFShutdown, IMFTransform,
     IMFDXGIDeviceManager, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
@@ -59,6 +60,55 @@ use windows::Win32::Media::MediaFoundation::{
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoIncrementMTAUsage, CoTaskMemFree};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
+
+struct HighResPollTimer(Option<HANDLE>);
+
+// Safety: `HANDLE` is a kernel waitable timer handle only accessed behind `&self` after creation
+// and closed once in `Drop`.
+unsafe impl Send for HighResPollTimer {}
+
+impl HighResPollTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Self(handle)
+    }
+
+    fn wait_1ms(&self) {
+        if let Some(h) = self.0 {
+            let due_time: i64 = -10_000; // 1 ms relative in 100-ns units
+            let ok = unsafe { SetWaitableTimer(h, &due_time, 0, None, None, false) }.is_ok();
+            if ok {
+                unsafe {
+                    let _ = WaitForSingleObject(h, 5);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Drop for HighResPollTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
 
 const NV12_RING_LEN: usize = 4;
 const ASYNC_POLL_TIMEOUT: Duration = Duration::from_millis(60);
@@ -117,6 +167,13 @@ pub(crate) struct EncodedAccessUnit {
     pub(crate) timestamp_us: i64,
     pub(crate) width: u32,
     pub(crate) height: u32,
+}
+
+/// Output of a single hardware encode attempt, indicating whether the input frame was
+/// actually submitted to the MFT (so callers do not consume keyframe/pacer flags on timeout).
+pub(crate) struct EncodeOutcome {
+    pub(crate) units: Vec<EncodedAccessUnit>,
+    pub(crate) submitted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +659,8 @@ pub(crate) struct MfHwH264Encoder {
     bitrate_bps: u32,
     friendly_name: String,
     param_cache: H264ParameterSetCache,
+    poll_timer: HighResPollTimer,
+    shut_down: bool,
 }
 
 impl MfHwH264Encoder {
@@ -752,9 +811,18 @@ impl MfHwH264Encoder {
             out_type
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| format!("out PAR: {e}"))?;
-            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
-            mft.SetOutputType(0, &out_type, 0)
-                .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
+            let _ = out_type.SetUINT32(
+                &MF_MT_MPEG2_PROFILE,
+                eAVEncH264VProfile_ConstrainedBase.0 as u32,
+            );
+            if mft.SetOutputType(0, &out_type, 0).is_err() {
+                let _ = out_type.SetUINT32(
+                    &MF_MT_MPEG2_PROFILE,
+                    eAVEncH264VProfile_Base.0 as u32,
+                );
+                mft.SetOutputType(0, &out_type, 0)
+                    .map_err(|e| format!("SetOutputType(H264) failed: {e}"))?;
+            }
         }
 
         // 2. Set NV12 Input Type SECOND.
@@ -833,7 +901,17 @@ impl MfHwH264Encoder {
             bitrate_bps: clamped_bps,
             friendly_name: friendly_name.to_string(),
             param_cache,
+            poll_timer: HighResPollTimer::new(),
+            shut_down: false,
         })
+    }
+
+    fn wait_poll_step(&self, started: Instant) {
+        if started.elapsed() < Duration::from_micros(1500) {
+            std::thread::yield_now();
+        } else {
+            self.poll_timer.wait_1ms();
+        }
     }
 
     pub(crate) fn friendly_name(&self) -> &str {
@@ -864,58 +942,76 @@ impl MfHwH264Encoder {
     }
 
     fn pull_one_output(&mut self, fallback_ts_us: i64) -> Result<Option<EncodedAccessUnit>, String> {
-        let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
-            dwStreamID: 0,
-            pSample: ManuallyDrop::new(if self.mft_provides_samples {
-                None
-            } else {
-                let sample = unsafe { MFCreateSample() }
-                    .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
-                let mem = unsafe { MFCreateMemoryBuffer(self.output_sample_size) }
-                    .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
-                unsafe { sample.AddBuffer(&mem) }
-                    .map_err(|e| format!("AddBuffer(out) failed: {e}"))?;
-                Some(sample)
-            }),
-            dwStatus: 0,
-            pEvents: ManuallyDrop::new(None),
-        };
+        let mut sample_opt = None;
+        for attempt in 0..2 {
+            let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(if self.mft_provides_samples {
+                    None
+                } else {
+                    let sample = unsafe { MFCreateSample() }
+                        .map_err(|e| format!("MFCreateSample(out) failed: {e}"))?;
+                    let mem = unsafe { MFCreateMemoryBuffer(self.output_sample_size) }
+                        .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
+                    unsafe { sample.AddBuffer(&mem) }
+                        .map_err(|e| format!("AddBuffer(out) failed: {e}"))?;
+                    Some(sample)
+                }),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            };
 
-        let mut status: u32 = 0;
-        let res = unsafe {
-            self.mft
-                .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status)
-        };
+            let mut status: u32 = 0;
+            let res = unsafe {
+                self.mft
+                    .ProcessOutput(0, std::slice::from_mut(&mut out_buf), &mut status)
+            };
 
-        // Always take ownership of ManuallyDrop COM handles so nothing leaks on any path.
-        let sample_opt = unsafe { ManuallyDrop::take(&mut out_buf.pSample) };
-        let _events_opt = unsafe { ManuallyDrop::take(&mut out_buf.pEvents) };
+            // Always take ownership of ManuallyDrop COM handles so nothing leaks on any path.
+            let taken_sample = unsafe { ManuallyDrop::take(&mut out_buf.pSample) };
+            let _events_opt = unsafe { ManuallyDrop::take(&mut out_buf.pEvents) };
 
-        match res {
-            Ok(()) => {}
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                return Ok(None);
-            }
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                // Re-read sequence header if the MFT updated its output format.
-                if let Ok(cur_out) = unsafe { self.mft.GetOutputCurrentType(0) } {
-                    let _ = unsafe { self.mft.SetOutputType(0, &cur_out, 0) };
-                    if let Ok(len) = unsafe { cur_out.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) } {
-                        if len > 0 {
-                            let mut seq = vec![0u8; len as usize];
-                            if unsafe {
-                                cur_out.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut seq, None)
-                            }
-                            .is_ok()
-                            {
-                                self.param_cache.ingest_annex_b(&seq);
+            match res {
+                Ok(()) => {
+                    sample_opt = taken_sample;
+                    break;
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    return Ok(None);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let new_out = unsafe { self.mft.GetOutputAvailableType(0, 0) }
+                        .or_else(|_| unsafe { self.mft.GetOutputCurrentType(0) });
+                    if let Ok(out_type) = new_out {
+                        let _ = unsafe { self.mft.SetOutputType(0, &out_type, 0) };
+                        if let Ok(stream_info) = unsafe { self.mft.GetOutputStreamInfo(0) } {
+                            let provide_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                                as u32;
+                            self.mft_provides_samples = (stream_info.dwFlags & provide_mask) != 0;
+                            self.output_sample_size = stream_info.cbSize.max(1_048_576);
+                        }
+                        let seq_type = unsafe { self.mft.GetOutputCurrentType(0) }.unwrap_or(out_type);
+                        if let Ok(len) = unsafe { seq_type.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) } {
+                            if len > 0 {
+                                let mut seq = vec![0u8; len as usize];
+                                if unsafe {
+                                    seq_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut seq, None)
+                                }
+                                .is_ok()
+                                {
+                                    self.param_cache.ingest_annex_b(&seq);
+                                }
                             }
                         }
                     }
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
+                Err(e) => return Err(format!("ProcessOutput failed: {e}")),
             }
-            Err(e) => return Err(format!("ProcessOutput failed: {e}")),
         }
 
         let Some(sample) = sample_opt else {
@@ -988,30 +1084,37 @@ impl MfHwH264Encoder {
         Ok(())
     }
 
-    /// Encodes a single VRAM NV12 `ID3D11Texture2D` directly through the hardware H.264 MFT.
-    pub(crate) fn encode_surface(
+    /// Drains pending async events and waits until the MFT can accept a new input frame
+    /// without exceeding `NV12_RING_LEN` in-flight surfaces.
+    fn wait_ready_for_input(
+        &mut self,
+        fallback_ts_us: i64,
+        out: &mut Vec<EncodedAccessUnit>,
+    ) -> Result<bool, String> {
+        if self.event_gen.is_none() {
+            return Ok(true);
+        }
+        self.drain_async_events_nonblocking(fallback_ts_us, out)?;
+
+        let started = Instant::now();
+        let deadline = started + ASYNC_POLL_TIMEOUT;
+        while self.need_input_count == 0 || self.pending_frames >= NV12_RING_LEN {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            self.wait_poll_step(started);
+            self.drain_async_events_nonblocking(fallback_ts_us, out)?;
+        }
+        Ok(true)
+    }
+
+    fn submit_and_collect(
         &mut self,
         nv12_texture: &ID3D11Texture2D,
         timestamp_us: i64,
         force_keyframe: bool,
+        mut produced: Vec<EncodedAccessUnit>,
     ) -> Result<Vec<EncodedAccessUnit>, String> {
-        let mut produced = Vec::new();
-
-        // Drain any pending async events before submitting input.
-        if self.event_gen.is_some() {
-            self.drain_async_events_nonblocking(timestamp_us, &mut produced)?;
-
-            // Wait briefly for the MFT to signal METransformNeedInput if none queued yet.
-            let deadline = Instant::now() + ASYNC_POLL_TIMEOUT;
-            while self.need_input_count == 0 {
-                if Instant::now() >= deadline {
-                    return Ok(produced);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-                self.drain_async_events_nonblocking(timestamp_us, &mut produced)?;
-            }
-        }
-
         if force_keyframe {
             if let Some(ref api) = self.codec_api {
                 set_codec_api_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -1051,7 +1154,8 @@ impl MfHwH264Encoder {
             // Poll briefly until we get an output OR the MFT asks for another input frame
             // (first frame of a 1-frame-pipelined driver).
             let out_before = produced.len();
-            let deadline = Instant::now() + ASYNC_POLL_TIMEOUT;
+            let started = Instant::now();
+            let deadline = started + ASYNC_POLL_TIMEOUT;
             loop {
                 self.drain_async_events_nonblocking(timestamp_us, &mut produced)?;
                 if produced.len() > out_before {
@@ -1065,7 +1169,7 @@ impl MfHwH264Encoder {
                 if Instant::now() >= deadline {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                self.wait_poll_step(started);
             }
         } else {
             self.pending_frames += 1;
@@ -1077,7 +1181,32 @@ impl MfHwH264Encoder {
         Ok(produced)
     }
 
+    /// Encodes a single VRAM NV12 `ID3D11Texture2D` directly through the hardware H.264 MFT.
+    pub(crate) fn encode_surface(
+        &mut self,
+        nv12_texture: &ID3D11Texture2D,
+        timestamp_us: i64,
+        force_keyframe: bool,
+    ) -> Result<EncodeOutcome, String> {
+        let mut produced = Vec::new();
+        if !self.wait_ready_for_input(timestamp_us, &mut produced)? {
+            return Ok(EncodeOutcome {
+                units: produced,
+                submitted: false,
+            });
+        }
+        let units = self.submit_and_collect(nv12_texture, timestamp_us, force_keyframe, produced)?;
+        Ok(EncodeOutcome {
+            units,
+            submitted: true,
+        })
+    }
+
     pub(crate) fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -1193,7 +1322,7 @@ impl HwVideoTierEncoder {
         bitrate_bps: u32,
         timestamp_us: i64,
         force_keyframe: bool,
-    ) -> Result<Vec<EncodedAccessUnit>, String> {
+    ) -> Result<EncodeOutcome, String> {
         let even_src_w = (src_w & !1).max(2);
         let even_src_h = (src_h & !1).max(2);
         let even_dst_w = (dst_w & !1).max(2);
@@ -1211,6 +1340,21 @@ impl HwVideoTierEncoder {
             bitrate_bps,
         )?;
 
+        // Wait for an available input slot BEFORE VideoProcessorBlt so we never overwrite an
+        // NV12 ring surface that the async MFT is still reading.
+        let mut produced = Vec::new();
+        let ready = self
+            .encoder
+            .as_mut()
+            .unwrap()
+            .wait_ready_for_input(timestamp_us, &mut produced)?;
+        if !ready {
+            return Ok(EncodeOutcome {
+                units: produced,
+                submitted: false,
+            });
+        }
+
         let nv12_tex = self
             .converter
             .as_mut()
@@ -1220,10 +1364,16 @@ impl HwVideoTierEncoder {
         let ts = timestamp_us.max(self.last_ts_us.saturating_add(1));
         self.last_ts_us = ts;
 
-        self.encoder
-            .as_mut()
-            .unwrap()
-            .encode_surface(&nv12_tex, ts, force_keyframe || was_uninitialized)
+        let units = self.encoder.as_mut().unwrap().submit_and_collect(
+            &nv12_tex,
+            ts,
+            force_keyframe || was_uninitialized,
+            produced,
+        )?;
+        Ok(EncodeOutcome {
+            units,
+            submitted: true,
+        })
     }
 
     /// Re-encodes the latest NV12 surface already sitting in VRAM as a fresh IDR keyframe
@@ -1232,16 +1382,22 @@ impl HwVideoTierEncoder {
         &mut self,
         timestamp_us: i64,
         bitrate_bps: u32,
-    ) -> Result<Vec<EncodedAccessUnit>, String> {
+    ) -> Result<EncodeOutcome, String> {
         let Some(nv12_tex) = self
             .converter
             .as_ref()
             .and_then(D3D11Nv12Converter::last_nv12_texture)
         else {
-            return Ok(Vec::new());
+            return Ok(EncodeOutcome {
+                units: Vec::new(),
+                submitted: false,
+            });
         };
         let Some(ref mut enc) = self.encoder else {
-            return Ok(Vec::new());
+            return Ok(EncodeOutcome {
+                units: Vec::new(),
+                submitted: false,
+            });
         };
         enc.set_bitrate_bps(bitrate_bps);
         let ts = timestamp_us.max(self.last_ts_us.saturating_add(1));
@@ -1311,7 +1467,7 @@ fn run_hw_h264_probe() -> Result<HwProbeResult, String> {
     let mut tier = HwVideoTierEncoder::default();
     let mut got_keyframe = false;
     for i in 0..4i64 {
-        let units = tier.encode_bgra_texture(
+        let outcome = tier.encode_bgra_texture(
             &device,
             &context,
             &bgra_tex,
@@ -1324,7 +1480,7 @@ fn run_hw_h264_probe() -> Result<HwProbeResult, String> {
             i * 33_333,
             i == 0,
         )?;
-        if units.iter().any(|u| u.is_keyframe && !u.data.is_empty()) {
+        if outcome.units.iter().any(|u| u.is_keyframe && !u.data.is_empty()) {
             got_keyframe = true;
             break;
         }
@@ -1452,7 +1608,7 @@ mod tests {
         let mut keyframes = 0usize;
         for i in 0..8i64 {
             let bitrate = if i < 4 { 3_000_000 } else { 1_500_000 };
-            let units = tier
+            let outcome = tier
                 .encode_bgra_texture(
                     &device,
                     &context,
@@ -1467,7 +1623,7 @@ mod tests {
                     i == 0 || i == 5,
                 )
                 .expect("encode_bgra_texture");
-            for u in units {
+            for u in outcome.units {
                 total_units += 1;
                 assert_eq!((u.width, u.height), (1280, 720));
                 if u.is_keyframe {
@@ -1487,7 +1643,7 @@ mod tests {
             .encode_cached_keyframe(1_000_000, 1_500_000)
             .expect("encode_cached_keyframe");
         assert!(
-            !cached.is_empty(),
+            !cached.units.is_empty(),
             "cached VRAM keyframe re-encode should emit an access unit"
         );
         tier.clear();

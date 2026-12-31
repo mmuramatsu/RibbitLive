@@ -12,10 +12,15 @@ mod sources;
 #[cfg(windows)]
 mod imp {
     use std::sync::Arc;
+    use std::time::Duration;
     use tauri::{AppHandle, Emitter};
     use tokio::sync::Mutex;
 
-    use super::broadcaster::{collect_viewer_stats_parallel, EventSink, NativeBroadcaster};
+    use super::broadcaster::{
+        collect_viewer_stats_parallel, should_attempt_hw_single_encode, EventSink,
+        NativeBroadcaster,
+    };
+    use super::hw_encoder::probe_hw_h264_encoder;
     use super::signaling::{
         CaptureSource, NativeAudioChoice, NativeAudioStatus, NativeBroadcastStats,
         NativeChangeSourceOptions, NativeIceCandidateDto, NativeQualityOptions, NativeStartOptions,
@@ -25,11 +30,49 @@ mod imp {
 
     #[derive(Default)]
     pub struct NativeBroadcastState {
-        inner: Mutex<NativeBroadcaster>,
+        inner: Arc<Mutex<NativeBroadcaster>>,
+        bwe_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     }
 
     impl NativeBroadcastState {
+        fn stop_bwe_task(&self) {
+            if let Ok(mut slot) = self.bwe_task.lock() {
+                if let Some(handle) = slot.take() {
+                    handle.abort();
+                }
+            }
+        }
+
+        fn start_bwe_task(&self) {
+            self.stop_bwe_task();
+            let inner = Arc::clone(&self.inner);
+            let handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(3));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    let snapshot = {
+                        let broadcaster = inner.lock().await;
+                        broadcaster.prepare_bwe_targets()
+                    };
+                    let Some((session_id, targets)) = snapshot else {
+                        continue;
+                    };
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let raw_viewers = collect_viewer_stats_parallel(targets).await;
+                    let mut broadcaster = inner.lock().await;
+                    broadcaster.apply_bwe_routing(session_id, &raw_viewers);
+                }
+            });
+            if let Ok(mut slot) = self.bwe_task.lock() {
+                *slot = Some(handle);
+            }
+        }
+
         pub fn shutdown_sync(&self) {
+            self.stop_bwe_task();
             if let Ok(mut guard) = self.inner.try_lock() {
                 guard.stop_broadcast();
             }
@@ -61,11 +104,23 @@ mod imp {
         app: AppHandle,
         state: tauri::State<'_, NativeBroadcastState>,
     ) -> Result<NativeStartResult, String> {
+        // Warm the HW H.264 probe off the Tokio worker pool before taking the broadcaster lock.
+        if should_attempt_hw_single_encode(options.codec.as_deref()) {
+            let _ = tokio::task::spawn_blocking(probe_hw_h264_encoder).await;
+        }
+        state.stop_bwe_task();
         let sink: EventSink = Arc::new(move |ev| {
             let _ = app.emit(NATIVE_SIGNAL_EVENT, ev);
         });
-        let mut broadcaster = state.inner.lock().await;
-        broadcaster.start_broadcast(options, sink)
+        let (result, is_hw) = {
+            let mut broadcaster = state.inner.lock().await;
+            let res = broadcaster.start_broadcast(options, sink)?;
+            (res, broadcaster.is_hw_single_encode())
+        };
+        if is_hw {
+            state.start_bwe_task();
+        }
+        Ok(result)
     }
 
     #[tauri::command]
@@ -149,6 +204,7 @@ mod imp {
     pub async fn native_stop_broadcast(
         state: tauri::State<'_, NativeBroadcastState>,
     ) -> Result<(), String> {
+        state.stop_bwe_task();
         let mut broadcaster = state.inner.lock().await;
         broadcaster.stop_broadcast();
         Ok(())
