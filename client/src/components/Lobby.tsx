@@ -109,8 +109,7 @@ export function Lobby({
         </div>
 
         <p className="lobby-subtitle">
-          Join an ephemeral room to share your screen with system or tab audio over direct WebRTC
-          peer-to-peer connections.
+          Direct screen sharing app. No servers, no bloat, just Ribbit.
         </p>
 
         {availableUpdate && (
