@@ -1,41 +1,40 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle as StdJoinHandle};
 use std::time::{Duration, Instant};
 
-use libwebrtc::audio_frame::AudioFrame;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
-use libwebrtc::peer_connection::{
-    BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
-};
+use libwebrtc::peer_connection::{BitrateSettings, OfferOptions, PeerConnection};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
-use libwebrtc::peer_connection_factory::{
-    ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
-};
-use libwebrtc::rtp_parameters::{DegradationPreference, RtpCodecCapability};
+use libwebrtc::peer_connection_factory::PeerConnectionFactory;
 use libwebrtc::rtp_sender::{RtpSender, VideoEncoderBackend};
 use libwebrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
 use libwebrtc::session_description::{SdpType, SessionDescription};
-use libwebrtc::stats::{IceCandidatePairState, QualityLimitationReason, RtcStats};
-use libwebrtc::video_codec::VideoCodec;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_track::RtcVideoTrack;
-use libwebrtc::MediaType;
 
 use crate::audio::{self, CaptureHandle as AudioCaptureHandle, LoopbackTarget};
 
+use super::audio_pacer::{
+    spawn_audio_pacer_thread, AudioPacerControl, AUDIO_MAX_QUEUED_SAMPLES,
+};
+use super::bwe_router::{
+    build_rtc_config, compute_light_tier_cap_kbps, compute_viewer_scale_down,
+    degradation_for_hint, evaluate_bwe_tier_step, resolve_capture_output_dims,
+    select_preferred_video_codecs_for_mode, should_attempt_hw_single_encode,
+    should_use_light_for_viewport, BweTierAction,
+};
 use super::capture::{
     compute_light_tier_dimensions, compute_scaled_dimensions, CaptureLimits, CaptureMetrics,
-    CapturePipeline, CaptureSession, FlushOutcome, HwCaptureCoordinator, HwVideoTier,
-    KeepaliveSignal, LastFrameCache, SharedStagingPipeline, PENDING_FLUSH_DELAY,
+    CapturePipeline, CaptureSession,
 };
+use super::hw_coordinator::{HwCaptureCoordinator, HwVideoTier};
 use super::hw_encoder::probe_hw_h264_encoder;
 use super::signaling::{
     enhance_opus_sdp, CaptureSourceKind, NativeAudioChoice, NativeAudioStatus,
@@ -44,117 +43,17 @@ use super::signaling::{
     NativeViewerStats,
 };
 use super::sources::resolve_source_target;
+use super::staging_pipeline::{
+    FlushOutcome, KeepaliveSignal, LastFrameCache, SharedStagingPipeline, PENDING_FLUSH_DELAY,
+};
+use super::stats::{
+    collect_viewer_stats_parallel, compute_viewer_bitrate_delta, format_pc_state, RawViewerStats,
+    StatsHeader,
+};
 
 const STREAM_ID: &str = "ribbit-live-native-stream";
-const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
-/// 10 ms at 48 kHz stereo = 480 frames * 2 channels = 960 i16 samples.
-const AUDIO_10MS_SAMPLES: usize = (audio::SAMPLE_RATE as usize / 100) * (audio::CHANNELS as usize);
-/// Cap queued audio at 80 ms (8 * 10 ms) to keep A/V latency tight without clock drift.
-const AUDIO_MAX_QUEUED_SAMPLES: usize = AUDIO_10MS_SAMPLES * 8;
 
 pub type EventSink = Arc<dyn Fn(NativeSignalEvent) + Send + Sync>;
-
-/// Idle-aware control signal for the 10 ms audio pacer thread.
-/// Sleeps on a `Condvar` (0 Hz) whenever there are 0 viewers or audio is disabled,
-/// emitting a brief 20 ms silence flush when audio turns off mid-stream so Opus DTX settles cleanly.
-struct AudioPacerState {
-    stopped: bool,
-    active: bool,
-    flush_silence_frames: u8,
-}
-
-struct AudioPacerControl {
-    state: StdMutex<AudioPacerState>,
-    cv: Condvar,
-}
-
-impl AudioPacerControl {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: StdMutex::new(AudioPacerState {
-                stopped: false,
-                active: false,
-                flush_silence_frames: 0,
-            }),
-            cv: Condvar::new(),
-        })
-    }
-
-    fn set_active(&self, active: bool, flush_on_deactivate: bool) {
-        if let Ok(mut guard) = self.state.lock() {
-            let next_flush = if guard.active && !active && flush_on_deactivate {
-                2
-            } else if active {
-                0
-            } else {
-                guard.flush_silence_frames
-            };
-            if guard.active == active && guard.flush_silence_frames == next_flush {
-                return;
-            }
-            guard.active = active;
-            guard.flush_silence_frames = next_flush;
-            self.cv.notify_all();
-        }
-    }
-
-    fn stop(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.stopped = true;
-            guard.active = false;
-            guard.flush_silence_frames = 0;
-            self.cv.notify_all();
-        }
-    }
-
-    /// Blocks with zero wakeups while idle. Returns `None` on stop, or `Some((is_active, did_sleep))`
-    /// where `is_active` is `true` while live audio is enabled (`false` for trailing silence flush
-    /// frames) and `did_sleep` is `true` whenever the thread actually parked on the idle `Condvar`.
-    fn wait_until_runnable(&self) -> Option<(bool, bool)> {
-        let Ok(mut guard) = self.state.lock() else {
-            return None;
-        };
-        let mut did_sleep = false;
-        loop {
-            if guard.stopped {
-                return None;
-            }
-            if guard.active {
-                return Some((true, did_sleep));
-            }
-            if guard.flush_silence_frames > 0 {
-                guard.flush_silence_frames -= 1;
-                return Some((false, did_sleep));
-            }
-            did_sleep = true;
-            let Ok(next) = self.cv.wait(guard) else {
-                return None;
-            };
-            guard = next;
-        }
-    }
-
-    /// Waits until `target_at`, returning `true` immediately if stopped.
-    /// Loops across spurious wakeups and unrelated state notifications so 10 ms pacing stays steady.
-    fn wait_until(&self, target_at: Instant) -> bool {
-        let Ok(mut guard) = self.state.lock() else {
-            return true;
-        };
-        loop {
-            if guard.stopped {
-                return true;
-            }
-            let remaining = target_at.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            let Ok((next, _)) = self.cv.wait_timeout(guard, remaining) else {
-                return true;
-            };
-            guard = next;
-        }
-    }
-}
 
 struct ViewerSlot {
     pc: PeerConnection,
@@ -303,26 +202,6 @@ fn close_peer_connection(pc: &PeerConnection) {
     pc.close();
 }
 
-fn format_pc_state(state: PeerConnectionState) -> &'static str {
-    match state {
-        PeerConnectionState::New => "new",
-        PeerConnectionState::Connecting => "connecting",
-        PeerConnectionState::Connected => "connected",
-        PeerConnectionState::Disconnected => "disconnected",
-        PeerConnectionState::Failed => "failed",
-        PeerConnectionState::Closed => "closed",
-    }
-}
-
-fn format_quality_limitation(reason: QualityLimitationReason) -> &'static str {
-    match reason {
-        QualityLimitationReason::None => "none",
-        QualityLimitationReason::Cpu => "cpu",
-        QualityLimitationReason::Bandwidth => "bandwidth",
-        QualityLimitationReason::Other => "other",
-    }
-}
-
 fn format_audio_label(
     mode: &str,
     target_label: Option<&str>,
@@ -338,205 +217,6 @@ fn format_audio_label(
     }
 }
 
-fn degradation_for_hint(content_hint: &str) -> DegradationPreference {
-    if content_hint.eq_ignore_ascii_case("motion") {
-        DegradationPreference::Balanced
-    } else {
-        DegradationPreference::MaintainResolution
-    }
-}
-
-fn resolve_preferred_video_mime(
-    requested_codec: Option<&str>,
-    has_hw_h264: bool,
-) -> &'static str {
-    match requested_codec
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("vp8") => "video/vp8",
-        Some("vp9") => "video/vp9",
-        Some("h264") => "video/h264",
-        Some("av1") => "video/av1",
-        _ => {
-            if has_hw_h264 {
-                "video/h264"
-            } else {
-                // Default software Auto directly to VP8 instead of software VP9 (~1.5-2x lower
-                // CPU per viewer across multi-viewer P2P mesh sessions). Users can still pick
-                // VP9 explicitly in the Source Picker if desired.
-                "video/vp8"
-            }
-        }
-    }
-}
-
-pub(crate) fn should_attempt_hw_single_encode(requested_codec: Option<&str>) -> bool {
-    match requested_codec
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("") | Some("auto") | Some("h264") => true,
-        _ => false,
-    }
-}
-
-fn select_preferred_video_codecs_for_mode(
-    factory: &PeerConnectionFactory,
-    requested_codec: Option<&str>,
-    hw_preencoded_h264: bool,
-) -> Vec<RtpCodecCapability> {
-    let caps = factory.get_rtp_sender_capabilities(MediaType::Video);
-    if caps.codecs.is_empty() {
-        return Vec::new();
-    }
-
-    let preferred_mime = if hw_preencoded_h264 {
-        "video/h264"
-    } else {
-        let hw_codecs = factory.video_encoder_codecs(VideoEncoderBackend::Hardware);
-        resolve_preferred_video_mime(requested_codec, hw_codecs.contains(&VideoCodec::H264))
-    };
-
-    let mut primary = Vec::new();
-    let mut rest = Vec::new();
-    for codec in caps.codecs {
-        if codec.mime_type.eq_ignore_ascii_case(preferred_mime) {
-            primary.push(codec);
-        } else {
-            rest.push(codec);
-        }
-    }
-
-    if preferred_mime.eq_ignore_ascii_case("video/h264") && primary.len() > 1 {
-        // Prefer Constrained Baseline (42e0xx) + packetization-mode=1 first for universal
-        // browser interoperability and exact alignment with libwebrtc's PassthroughVideoEncoder.
-        primary.sort_by_key(|codec| {
-            let fmtp = codec
-                .sdp_fmtp_line
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let is_cb = fmtp.contains("profile-level-id=42e0");
-            let is_base = fmtp.contains("profile-level-id=4200");
-            let is_mode1 = fmtp.contains("packetization-mode=1");
-            match (is_cb, is_base, is_mode1) {
-                (true, _, true) => 0u8,
-                (false, true, true) => 1,
-                (true, _, false) => 2,
-                (false, true, false) => 3,
-                (_, _, true) => 4,
-                _ => 5,
-            }
-        });
-    }
-
-    if primary.is_empty() {
-        rest
-    } else if hw_preencoded_h264 {
-        // In PreEncoded H.264 mode, never advertise VP8/VP9/AV1 fallback codecs that the
-        // passthrough encoder cannot produce; keep only transport companions (RTX/FEC/RED).
-        for codec in rest {
-            let mime = codec.mime_type.as_str();
-            if mime.eq_ignore_ascii_case("video/rtx")
-                || mime.eq_ignore_ascii_case("video/red")
-                || mime.eq_ignore_ascii_case("video/ulpfec")
-                || mime.eq_ignore_ascii_case("video/flexfec-03")
-            {
-                primary.push(codec);
-            }
-        }
-        primary
-    } else {
-        primary.extend(rest);
-        primary
-    }
-}
-
-fn build_rtc_config(ice_servers: &[NativeIceServer]) -> RtcConfiguration {
-    let mut cfg = RtcConfiguration::default();
-    // Gather once per viewer PC instead of keeping continual ICE re-gathering timers
-    // alive on every outbound connection; on failure, viewers tear down cleanly and can re-watch.
-    cfg.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
-    cfg.ice_transport_type = IceTransportsType::All;
-
-    if ice_servers.is_empty() {
-        cfg.ice_servers = vec![IceServer {
-            urls: vec![DEFAULT_STUN_URL.to_string()],
-            username: String::new(),
-            password: String::new(),
-        }];
-    } else {
-        cfg.ice_servers = ice_servers
-            .iter()
-            .filter(|s| !s.urls.is_empty())
-            .map(|s| IceServer {
-                urls: s.urls.clone(),
-                username: s.username.clone().unwrap_or_default(),
-                password: s.password.clone().unwrap_or_default(),
-            })
-            .collect();
-    }
-
-    cfg
-}
-
-/// Computes the discrete `scale_resolution_down_by` factor (`1.0..=4.0`) for a viewer displaying
-/// the stream inside `(req_w, req_h)` physical pixels using `object-fit: contain`.
-/// Uses a 1.25x headroom threshold and rounds downward to clean steps so text is never undersampled.
-pub(crate) fn compute_viewer_scale_down(
-    cap_w: u32,
-    cap_h: u32,
-    req_w: Option<u32>,
-    req_h: Option<u32>,
-) -> f64 {
-    let (Some(rw), Some(rh)) = (req_w, req_h) else {
-        return 1.0;
-    };
-    if cap_w == 0 || cap_h == 0 || rw == 0 || rh == 0 {
-        return 1.0;
-    }
-
-    let raw = (f64::from(cap_w) / f64::from(rw)).max(f64::from(cap_h) / f64::from(rh));
-    if !raw.is_finite() || raw < 1.25 {
-        return 1.0;
-    }
-
-    // Never scale below 320x180 so tiny preview windows stay legible.
-    let max_allowed_w = (f64::from(cap_w) / 320.0).max(1.0);
-    let max_allowed_h = (f64::from(cap_h) / 180.0).max(1.0);
-    let capped = raw.min(max_allowed_w).min(max_allowed_h).min(4.0);
-
-    const STEPS: [f64; 6] = [4.0, 3.0, 2.5, 2.0, 1.5, 1.25];
-    for step in STEPS {
-        if capped >= step {
-            return step;
-        }
-    }
-    1.0
-}
-
-pub(crate) fn resolve_capture_output_dims(
-    initial_source_w: u32,
-    initial_source_h: u32,
-    live_raw_w: u32,
-    live_raw_h: u32,
-    max_w: u32,
-    max_h: u32,
-) -> (u32, u32) {
-    let raw_w = if live_raw_w > 0 {
-        live_raw_w
-    } else {
-        initial_source_w
-    };
-    let raw_h = if live_raw_h > 0 {
-        live_raw_h
-    } else {
-        initial_source_h
-    };
-    compute_scaled_dimensions(raw_w.max(64), raw_h.max(64), max_w, max_h)
-}
-
 fn current_capture_output_dims(session: &BroadcastSession) -> (u32, u32) {
     resolve_capture_output_dims(
         session.source_width,
@@ -546,89 +226,6 @@ fn current_capture_output_dims(session: &BroadcastSession) -> (u32, u32) {
         session.limits.max_width.load(Ordering::Relaxed),
         session.limits.max_height.load(Ordering::Relaxed),
     )
-}
-
-/// Upper bitrate cap for the Light GPU tier (e.g., 6 Mbps Full -> 2.0 Mbps Light).
-pub(crate) fn compute_light_tier_cap_kbps(full_bitrate_kbps: u32) -> u32 {
-    (full_bitrate_kbps / 3).clamp(800, 2500)
-}
-
-/// Returns `true` when a viewer's physical viewport is small enough that the Light GPU tier
-/// (<= 720p30) delivers crisp text while saving encoder work and upload bandwidth.
-pub(crate) fn should_use_light_for_viewport(
-    cap_w: u32,
-    cap_h: u32,
-    req_w: Option<u32>,
-    req_h: Option<u32>,
-) -> bool {
-    compute_viewer_scale_down(cap_w, cap_h, req_w, req_h) >= 1.5
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BweTierAction {
-    Keep,
-    DemoteToLight,
-    PromoteToFull,
-}
-
-/// Pure hysteresis decision for automatic Full <-> Light BWE tier routing so one slow viewer
-/// moves to the Light GPU tier without dragging down healthy Full-tier viewers, and never flaps.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_bwe_tier_step(
-    current_tier: HwVideoTier,
-    bwe_demoted: bool,
-    viewport_wants_light: bool,
-    quality_limitation: &str,
-    target_bitrate_kbps: u32,
-    full_bitrate_kbps: u32,
-    light_target_kbps: u32,
-    light_cap_kbps: u32,
-    since_last_switch: Duration,
-    promote_cooldown_secs: u64,
-    low_bwe_streak: &mut u8,
-    high_bwe_streak: &mut u8,
-) -> BweTierAction {
-    match current_tier {
-        HwVideoTier::Full => {
-            *high_bwe_streak = 0;
-            let low_bwe = quality_limitation == "bandwidth"
-                || (target_bitrate_kbps > 0
-                    && target_bitrate_kbps < (full_bitrate_kbps.saturating_mul(55) / 100));
-            if low_bwe {
-                *low_bwe_streak = low_bwe_streak.saturating_add(1);
-                if *low_bwe_streak >= 2 {
-                    *low_bwe_streak = 0;
-                    return BweTierAction::DemoteToLight;
-                }
-            } else {
-                *low_bwe_streak = 0;
-            }
-            BweTierAction::Keep
-        }
-        HwVideoTier::Light => {
-            *low_bwe_streak = 0;
-            if !bwe_demoted || viewport_wants_light {
-                *high_bwe_streak = 0;
-                return BweTierAction::Keep;
-            }
-            let promote_threshold = (full_bitrate_kbps.saturating_mul(70) / 100)
-                .max(light_target_kbps.saturating_mul(110) / 100)
-                .max(light_cap_kbps * 90 / 100);
-            let healthy = quality_limitation == "none"
-                && target_bitrate_kbps >= promote_threshold
-                && since_last_switch >= Duration::from_secs(promote_cooldown_secs);
-            if healthy {
-                *high_bwe_streak = high_bwe_streak.saturating_add(1);
-                if *high_bwe_streak >= 3 {
-                    *high_bwe_streak = 0;
-                    return BweTierAction::PromoteToFull;
-                }
-            } else {
-                *high_bwe_streak = 0;
-            }
-            BweTierAction::Keep
-        }
-    }
 }
 
 fn sync_active_video_viewers(session: &BroadcastSession) {
@@ -739,133 +336,6 @@ impl Drop for NativeBroadcaster {
     }
 }
 
-pub(crate) struct StatsHeader {
-    session_id: u64,
-    source_title: String,
-    capture_width: u32,
-    capture_height: u32,
-    capture_fps: f64,
-    readback_ms: f64,
-    yuv_ms: f64,
-    gpu_encode_ms: f64,
-}
-
-pub(crate) struct RawViewerStats {
-    viewer_id: String,
-    state: String,
-    width: u32,
-    height: u32,
-    fps: f64,
-    bytes_sent: Option<u64>,
-    sampled_at: Instant,
-    target_bitrate_kbps: u32,
-    encoder_implementation: String,
-    is_hardware_encoder: bool,
-    rtt_ms: Option<u32>,
-    quality_limitation: String,
-}
-
-async fn sample_single_viewer_stats(viewer_id: String, pc: PeerConnection) -> RawViewerStats {
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut fps = 0.0f64;
-    let mut bytes_sent: Option<u64> = None;
-    let mut target_bitrate_kbps = 0u32;
-    let mut encoder_impl = String::new();
-    let mut is_hw = false;
-    let mut rtt_ms: Option<u32> = None;
-    let mut quality_lim = "none".to_string();
-    let mut sampled_at = Instant::now();
-
-    if let Ok(stats) = pc.get_stats().await {
-        sampled_at = Instant::now();
-        for st in stats {
-            match st {
-                RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
-                    bytes_sent = Some(o.sent.bytes_sent);
-                    width = o.outbound.frame_width;
-                    height = o.outbound.frame_height;
-                    fps = o.outbound.frames_per_second;
-                    target_bitrate_kbps = (o.outbound.target_bitrate / 1000.0).round() as u32;
-                    encoder_impl = o.outbound.encoder_implementation;
-                    is_hw = o.outbound.power_efficient_encoder;
-                    quality_lim =
-                        format_quality_limitation(o.outbound.quality_limitation_reason).to_string();
-                }
-                RtcStats::CandidatePair(cp)
-                    if cp.candidate_pair.state == Some(IceCandidatePairState::Succeeded)
-                        && cp.candidate_pair.current_round_trip_time > 0.0 =>
-                {
-                    rtt_ms = Some(
-                        (cp.candidate_pair.current_round_trip_time * 1000.0).round() as u32,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
-    RawViewerStats {
-        viewer_id,
-        state: format_pc_state(pc.connection_state()).to_string(),
-        width,
-        height,
-        fps,
-        bytes_sent,
-        sampled_at,
-        target_bitrate_kbps,
-        encoder_implementation: encoder_impl,
-        is_hardware_encoder: is_hw,
-        rtt_ms,
-        quality_limitation: quality_lim,
-    }
-}
-
-fn compute_viewer_bitrate_delta(
-    bytes_sent: u64,
-    sampled_at: Instant,
-    last_bytes_sent: &mut u64,
-    last_stats_at: &mut Instant,
-) -> u32 {
-    let Some(elapsed) = sampled_at.checked_duration_since(*last_stats_at) else {
-        // Ignore out-of-order stats sample so byte/time baselines never roll backward.
-        return 0;
-    };
-    let dt = elapsed.as_secs_f64().max(0.001);
-    let db = bytes_sent.saturating_sub(*last_bytes_sent);
-    if bytes_sent >= *last_bytes_sent {
-        *last_bytes_sent = bytes_sent;
-    }
-    *last_stats_at = sampled_at;
-    ((db as f64 * 8.0) / dt / 1000.0).round() as u32
-}
-
-/// Queries `pc.get_stats()` concurrently across all viewers without holding the broadcaster lock.
-pub(crate) async fn collect_viewer_stats_parallel(
-    targets: Vec<(String, PeerConnection)>,
-) -> Vec<RawViewerStats> {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    if targets.len() == 1 {
-        let (viewer_id, pc) = targets.into_iter().next().unwrap();
-        return vec![sample_single_viewer_stats(viewer_id, pc).await];
-    }
-
-    let mut join_set = tokio::task::JoinSet::new();
-    for (viewer_id, pc) in targets {
-        join_set.spawn(sample_single_viewer_stats(viewer_id, pc));
-    }
-
-    let mut results = Vec::new();
-    while let Some(joined) = join_set.join_next().await {
-        if let Ok(item) = joined {
-            results.push(item);
-        }
-    }
-    results
-}
-
 impl NativeBroadcaster {
     fn ensure_factory(&mut self) -> PeerConnectionFactory {
         if let Some(ref factory) = self.factory {
@@ -935,80 +405,12 @@ impl NativeBroadcaster {
         let audio_pcm_queue: Arc<StdMutex<VecDeque<i16>>> =
             Arc::new(StdMutex::new(VecDeque::with_capacity(AUDIO_MAX_QUEUED_SAMPLES)));
         let audio_pacer_ctrl = AudioPacerControl::new();
-        let pacer_queue = Arc::clone(&audio_pcm_queue);
-        let pacer_ctrl = Arc::clone(&audio_pacer_ctrl);
-        let pacer_source = audio_source.clone();
-        let rt_handle = tokio::runtime::Handle::current();
-
-        let audio_pacer_thread = thread::Builder::new()
-            .name("ribbit-live-audio-pacer".to_string())
-            .spawn(move || {
-                let mut frame_samples = vec![0i16; AUDIO_10MS_SAMPLES];
-                let silence = vec![0i16; AUDIO_10MS_SAMPLES];
-                let mut initialized = false;
-                let mut start = Instant::now();
-                let mut tick: u64 = 0;
-
-                while let Some((is_active, did_sleep)) = pacer_ctrl.wait_until_runnable() {
-                    if !initialized || did_sleep {
-                        initialized = true;
-                        start = Instant::now();
-                        tick = 0;
-                    }
-
-                    tick += 1;
-                    let mut target_at = start + Duration::from_millis(tick * 10);
-                    let now = Instant::now();
-                    if now.saturating_duration_since(target_at) > Duration::from_millis(50) {
-                        // Guard against OS sleep/resume or long scheduler stalls triggering a
-                        // tight catch-up burst of stale audio frames.
-                        start = now;
-                        tick = 1;
-                        target_at = start + Duration::from_millis(10);
-                    }
-                    if pacer_ctrl.wait_until(target_at) {
-                        break;
-                    }
-
-                    let slice = if is_active {
-                        let has_samples = if let Ok(mut q) = pacer_queue.lock() {
-                            if q.len() >= AUDIO_10MS_SAMPLES {
-                                let (s1, s2) = q.as_slices();
-                                let first = s1.len().min(AUDIO_10MS_SAMPLES);
-                                frame_samples[..first].copy_from_slice(&s1[..first]);
-                                if first < AUDIO_10MS_SAMPLES {
-                                    let rem = AUDIO_10MS_SAMPLES - first;
-                                    frame_samples[first..].copy_from_slice(&s2[..rem]);
-                                }
-                                q.drain(..AUDIO_10MS_SAMPLES);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if has_samples {
-                            &frame_samples[..]
-                        } else {
-                            &silence[..]
-                        }
-                    } else {
-                        &silence[..]
-                    };
-
-                    let frame = AudioFrame {
-                        data: Cow::Borrowed(slice),
-                        sample_rate: audio::SAMPLE_RATE,
-                        num_channels: u32::from(audio::CHANNELS),
-                        samples_per_channel: (AUDIO_10MS_SAMPLES / (audio::CHANNELS as usize))
-                            as u32,
-                    };
-                    // Fast path (queue_size_ms = 0) completes synchronously without blocking.
-                    let _ = rt_handle.block_on(pacer_source.capture_frame(&frame));
-                }
-            })
-            .map_err(|e| format!("Failed to spawn audio pacer thread: {e}"))?;
+        let audio_pacer_thread = spawn_audio_pacer_thread(
+            audio_source.clone(),
+            Arc::clone(&audio_pcm_queue),
+            Arc::clone(&audio_pacer_ctrl),
+            tokio::runtime::Handle::current(),
+        )?;
 
         let limits = CaptureLimits::new(opts.max_width, opts.max_height, max_fps);
         let metrics = CaptureMetrics::new();
@@ -2339,6 +1741,8 @@ fn apply_audio_choice(
 mod tests {
     use super::*;
     use crate::native::sources::list_capture_sources_impl;
+    use libwebrtc::peer_connection_factory::RtcConfiguration;
+    use libwebrtc::stats::RtcStats;
 
     #[tokio::test]
     async fn broadcaster_starts_negotiates_and_tears_down_cleanly() {
@@ -2496,311 +1900,6 @@ mod tests {
                 assert!(!broadcaster.is_active());
             }
         }
-    }
-
-    #[test]
-    fn viewer_scale_down_preserves_sharpness_and_steps_cleanly() {
-        // Near-native or larger display -> keep 1.0
-        assert_eq!(compute_viewer_scale_down(1920, 1080, None, None), 1.0);
-        assert_eq!(compute_viewer_scale_down(1920, 1080, Some(1920), Some(1080)), 1.0);
-        assert_eq!(compute_viewer_scale_down(1920, 1080, Some(2560), Some(1440)), 1.0);
-        assert_eq!(compute_viewer_scale_down(1920, 1080, Some(1600), Some(900)), 1.0);
-
-        // Common windowed sizes -> discrete clean steps
-        assert_eq!(compute_viewer_scale_down(1920, 1080, Some(1280), Some(720)), 1.5);
-        assert_eq!(compute_viewer_scale_down(1920, 1080, Some(960), Some(540)), 2.0);
-        assert_eq!(compute_viewer_scale_down(2560, 1440, Some(1280), Some(720)), 2.0);
-        assert_eq!(compute_viewer_scale_down(3840, 2160, Some(960), Some(540)), 4.0);
-
-        // Letterboxed height constrains object-fit: contain box
-        assert_eq!(compute_viewer_scale_down(1920, 1080, Some(1920), Some(540)), 2.0);
-
-        // Never scale tiny windows below 320x180
-        assert_eq!(compute_viewer_scale_down(640, 360, Some(100), Some(100)), 2.0);
-    }
-
-    #[test]
-    fn capture_output_dims_tracks_window_growth_and_quality_caps() {
-        // Before first WGC frame arrives (live raw = 0), fall back to initial source size.
-        assert_eq!(
-            resolve_capture_output_dims(800, 600, 0, 0, 1920, 1080),
-            (800, 600)
-        );
-
-        // Shared window started at 800x600 then maximized to 1920x1080 -> uses live size.
-        assert_eq!(
-            resolve_capture_output_dims(800, 600, 1920, 1080, 1920, 1080),
-            (1920, 1080)
-        );
-
-        // 1440p monitor upgraded from 1080p cap to native (0x0) -> immediately reflects 1440p.
-        assert_eq!(
-            resolve_capture_output_dims(2560, 1440, 2560, 1440, 0, 0),
-            (2560, 1440)
-        );
-
-        // 1440p monitor capped down to 1080p -> bounded by active quality limit.
-        assert_eq!(
-            resolve_capture_output_dims(2560, 1440, 2560, 1440, 1920, 1080),
-            (1920, 1080)
-        );
-    }
-
-    #[test]
-    fn preferred_video_mime_uses_hw_h264_else_vp8_and_honors_overrides() {
-        assert_eq!(resolve_preferred_video_mime(None, true), "video/h264");
-        assert_eq!(resolve_preferred_video_mime(Some("auto"), true), "video/h264");
-        assert_eq!(resolve_preferred_video_mime(None, false), "video/vp8");
-        assert_eq!(resolve_preferred_video_mime(Some("auto"), false), "video/vp8");
-        assert_eq!(resolve_preferred_video_mime(Some("vp9"), false), "video/vp9");
-        assert_eq!(resolve_preferred_video_mime(Some("vp9"), true), "video/vp9");
-        assert_eq!(resolve_preferred_video_mime(Some("h264"), false), "video/h264");
-    }
-
-    #[test]
-    fn audio_pacer_control_tracks_sleep_and_ignores_redundant_notifications() {
-        let ctrl = AudioPacerControl::new();
-
-        // While already active, wait_until_runnable reports did_sleep = false.
-        ctrl.set_active(true, false);
-        assert_eq!(ctrl.wait_until_runnable(), Some((true, false)));
-
-        // Deactivating with flush emits two trailing silence frames, then parks.
-        ctrl.set_active(false, true);
-        assert_eq!(ctrl.wait_until_runnable(), Some((false, false)));
-        assert_eq!(ctrl.wait_until_runnable(), Some((false, false)));
-
-        // Blocking on idle and waking reports did_sleep = true.
-        let ctrl_wake = Arc::clone(&ctrl);
-        let wake_thread = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            ctrl_wake.set_active(true, false);
-        });
-        assert_eq!(ctrl.wait_until_runnable(), Some((true, true)));
-        wake_thread.join().unwrap();
-
-        // Redundant set_active(true) notifications must NOT wake wait_until early.
-        let ctrl_notify = Arc::clone(&ctrl);
-        let notify_thread = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(10));
-            ctrl_notify.set_active(true, true);
-            ctrl_notify.set_active(true, false);
-        });
-        let t0 = Instant::now();
-        let stopped = ctrl.wait_until(t0 + Duration::from_millis(45));
-        assert!(!stopped);
-        assert!(t0.elapsed() >= Duration::from_millis(35));
-        notify_thread.join().unwrap();
-
-        // stop() wakes wait_until immediately.
-        let ctrl_stop = Arc::clone(&ctrl);
-        let stop_thread = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(10));
-            ctrl_stop.stop();
-        });
-        let t1 = Instant::now();
-        assert!(ctrl.wait_until(t1 + Duration::from_secs(5)));
-        assert!(t1.elapsed() < Duration::from_secs(1));
-        stop_thread.join().unwrap();
-    }
-
-    #[test]
-    fn viewer_bitrate_delta_ignores_out_of_order_samples() {
-        let t0 = Instant::now();
-        let t1 = t0 + Duration::from_secs(2);
-        let t2 = t0 + Duration::from_secs(4);
-        let mut last_bytes = 0u64;
-        let mut last_at = t0;
-
-        // 500_000 bytes in 4s = 1_000 kbps
-        assert_eq!(
-            compute_viewer_bitrate_delta(500_000, t2, &mut last_bytes, &mut last_at),
-            1000
-        );
-        assert_eq!(last_bytes, 500_000);
-        assert_eq!(last_at, t2);
-
-        // Older sample arriving out of order must NOT roll baselines backward.
-        assert_eq!(
-            compute_viewer_bitrate_delta(200_000, t1, &mut last_bytes, &mut last_at),
-            0
-        );
-        assert_eq!(last_bytes, 500_000);
-        assert_eq!(last_at, t2);
-    }
-
-    #[test]
-    fn hw_single_encode_codec_policy_honors_explicit_overrides() {
-        assert!(should_attempt_hw_single_encode(None));
-        assert!(should_attempt_hw_single_encode(Some("")));
-        assert!(should_attempt_hw_single_encode(Some("auto")));
-        assert!(should_attempt_hw_single_encode(Some("AUTO")));
-        assert!(should_attempt_hw_single_encode(Some("h264")));
-        assert!(should_attempt_hw_single_encode(Some("H264")));
-        assert!(!should_attempt_hw_single_encode(Some("vp8")));
-        assert!(!should_attempt_hw_single_encode(Some("vp9")));
-        assert!(!should_attempt_hw_single_encode(Some("av1")));
-    }
-
-    #[test]
-    fn light_tier_cap_and_viewport_threshold_scale_sensibly() {
-        assert_eq!(compute_light_tier_cap_kbps(6000), 2000);
-        assert_eq!(compute_light_tier_cap_kbps(1500), 800);
-        assert_eq!(compute_light_tier_cap_kbps(12000), 2500);
-
-        // Full-screen or large 1080p viewport -> stays on Full tier.
-        assert!(!should_use_light_for_viewport(1920, 1080, None, None));
-        assert!(!should_use_light_for_viewport(1920, 1080, Some(1920), Some(1080)));
-        assert!(!should_use_light_for_viewport(1920, 1080, Some(1600), Some(900)));
-
-        // Small windowed viewport (scale >= 1.5x) -> routes to Light GPU tier.
-        assert!(should_use_light_for_viewport(1920, 1080, Some(1280), Some(720)));
-        assert!(should_use_light_for_viewport(1920, 1080, Some(960), Some(540)));
-    }
-
-    #[test]
-    fn bwe_tier_router_demotes_and_promotes_with_hysteresis_and_cooldown() {
-        let mut low_streak = 0u8;
-        let mut high_streak = 0u8;
-
-        // 1 low-BWE tick is absorbed (no flap on single spike).
-        assert_eq!(
-            evaluate_bwe_tier_step(
-                HwVideoTier::Full,
-                false,
-                false,
-                "none",
-                2500,
-                6000,
-                2000,
-                2000,
-                Duration::from_secs(30),
-                12,
-                &mut low_streak,
-                &mut high_streak,
-            ),
-            BweTierAction::Keep
-        );
-        assert_eq!(low_streak, 1);
-
-        // 2nd consecutive low-BWE or bandwidth-limited tick demotes only this viewer to Light.
-        assert_eq!(
-            evaluate_bwe_tier_step(
-                HwVideoTier::Full,
-                false,
-                false,
-                "bandwidth",
-                2500,
-                6000,
-                2000,
-                2000,
-                Duration::from_secs(30),
-                12,
-                &mut low_streak,
-                &mut high_streak,
-            ),
-            BweTierAction::DemoteToLight
-        );
-        assert_eq!(low_streak, 0);
-
-        // Viewport-routed Light viewer (!bwe_demoted) never auto-promotes via BWE.
-        assert_eq!(
-            evaluate_bwe_tier_step(
-                HwVideoTier::Light,
-                false,
-                true,
-                "none",
-                5000,
-                6000,
-                2000,
-                2000,
-                Duration::from_secs(60),
-                12,
-                &mut low_streak,
-                &mut high_streak,
-            ),
-            BweTierAction::Keep
-        );
-
-        // BWE-demoted viewer during cooldown stays on Light even with high BWE.
-        assert_eq!(
-            evaluate_bwe_tier_step(
-                HwVideoTier::Light,
-                true,
-                false,
-                "none",
-                3000,
-                6000,
-                2000,
-                2000,
-                Duration::from_secs(5),
-                12,
-                &mut low_streak,
-                &mut high_streak,
-            ),
-            BweTierAction::Keep
-        );
-
-        // After cooldown elapses, mid-bandwidth (2500-3200 kbps < 70% of 6000) must stay on Light
-        // so viewers never oscillate between Light and Full.
-        assert_eq!(
-            evaluate_bwe_tier_step(
-                HwVideoTier::Light,
-                true,
-                false,
-                "none",
-                3200,
-                6000,
-                2000,
-                2000,
-                Duration::from_secs(15),
-                12,
-                &mut low_streak,
-                &mut high_streak,
-            ),
-            BweTierAction::Keep
-        );
-        assert_eq!(high_streak, 0);
-
-        // Above 70% of Full bitrate (4200 kbps), requires 3 consecutive healthy ticks to promote.
-        for expected_streak in 1..=2 {
-            assert_eq!(
-                evaluate_bwe_tier_step(
-                    HwVideoTier::Light,
-                    true,
-                    false,
-                    "none",
-                    4200,
-                    6000,
-                    2000,
-                    2000,
-                    Duration::from_secs(15),
-                    12,
-                    &mut low_streak,
-                    &mut high_streak,
-                ),
-                BweTierAction::Keep
-            );
-            assert_eq!(high_streak, expected_streak);
-        }
-        assert_eq!(
-            evaluate_bwe_tier_step(
-                HwVideoTier::Light,
-                true,
-                false,
-                "none",
-                4200,
-                6000,
-                2000,
-                2000,
-                Duration::from_secs(15),
-                12,
-                &mut low_streak,
-                &mut high_streak,
-            ),
-            BweTierAction::PromoteToFull
-        );
-        assert_eq!(high_streak, 0);
     }
 
     #[tokio::test]

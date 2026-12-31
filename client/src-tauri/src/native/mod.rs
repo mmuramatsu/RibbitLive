@@ -1,13 +1,23 @@
 pub mod signaling;
 
 #[cfg(windows)]
+mod audio_pacer;
+#[cfg(windows)]
 mod broadcaster;
 #[cfg(windows)]
+mod bwe_router;
+#[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod hw_coordinator;
 #[cfg(windows)]
 mod hw_encoder;
 #[cfg(windows)]
 mod sources;
+#[cfg(windows)]
+mod staging_pipeline;
+#[cfg(windows)]
+mod stats;
 
 #[cfg(windows)]
 mod imp {
@@ -16,11 +26,10 @@ mod imp {
     use tauri::{AppHandle, Emitter};
     use tokio::sync::Mutex;
 
-    use super::broadcaster::{
-        collect_viewer_stats_parallel, should_attempt_hw_single_encode, EventSink,
-        NativeBroadcaster,
-    };
+    use super::broadcaster::{EventSink, NativeBroadcaster};
+    use super::bwe_router::should_attempt_hw_single_encode;
     use super::hw_encoder::probe_hw_h264_encoder;
+    use super::stats::collect_viewer_stats_parallel;
     use super::signaling::{
         CaptureSource, NativeAudioChoice, NativeAudioStatus, NativeBroadcastStats,
         NativeChangeSourceOptions, NativeIceCandidateDto, NativeQualityOptions, NativeStartOptions,
