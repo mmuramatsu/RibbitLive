@@ -4,6 +4,12 @@ A browser-based, peer-to-peer (P2P) screen sharing application built around **We
 
 See [software_requirements_specification.md](./software_requirements_specification.md) for the complete specification.
 
+<p align="center">
+  <img src="./docs/media/demo.gif" alt="Ribbit Live Demo — joining a room, watching a live P2P WebRTC stream, and stopping playback" width="840" />
+  <br />
+  <em>Joining a room, selectively watching a live P2P WebRTC stream with real-time stats, and stopping playback.</em>
+</p>
+
 ## Architecture
 
 This repository is organized as an npm workspaces monorepo:
@@ -19,6 +25,16 @@ This repository is organized as an npm workspaces monorepo:
 - **Screen & System/Tab Audio Sharing:** Uses `navigator.mediaDevices.getDisplayMedia()` with `1920x1080` at `30 fps` (default) or `60 fps` (high motion), and handles both in-app **Stop Sharing** and the browser's native stop control.
 - **Concurrent Broadcasters & Multi-Viewer Support:** Multiple participants can share simultaneously, and multiple viewers can watch the same broadcaster independently.
 - **Playback Controls & Live Stats:** Local volume slider, mute toggle, fullscreen mode, **Stop Watching**, and real-time resolution/FPS/bitrate/RTT stats.
+
+## Screenshots
+
+### Watching a Live Stream
+
+![Ribbit Live — watching a live P2P screen share with real-time stats](./docs/media/room-watching.png)
+
+| Lobby | Broadcasting (Room Owner) |
+| :---: | :---: |
+| ![Ribbit Live Lobby](./docs/media/lobby.png) | ![Ribbit Live Broadcasting View](./docs/media/room-broadcasting.png) |
 
 ## Getting Started
 
@@ -48,6 +64,12 @@ Open `http://localhost:5173` in two browser windows to test joining the same roo
 npm run typecheck
 npm run test
 npm run build
+```
+
+To regenerate the README demo GIF, MP4, and screenshots in `docs/media/` via Playwright and `ffmpeg`:
+
+```bash
+npm run docs:capture
 ```
 
 ### Desktop App (Tauri — Native Windows Broadcaster & Per-App Audio)

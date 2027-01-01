@@ -18,10 +18,12 @@
     "build": "npm run build:shared && npm run build --workspace=@ribbitlive/server && npm run build --workspace=@ribbitlive/client",
     "typecheck": "npm run build:shared && npm run typecheck --workspace=@ribbitlive/server && npm run typecheck --workspace=@ribbitlive/client",
     "test": "npm run build:shared && npm run test --workspace=@ribbitlive/server",
-    "version:bump": "node scripts/bump-version.mjs"
+    "version:bump": "node scripts/bump-version.mjs",
+    "docs:capture": "npm run build && node scripts/capture-demo.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
+    "playwright": "^1.66.1",
     "typescript": "^5.8.2"
   },
   "engines": {
